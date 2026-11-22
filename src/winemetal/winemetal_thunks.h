@@ -499,6 +499,11 @@ struct unixcall_mtlresidencyset_addallocations {
   uint64_t count;
 };
 
+struct unixcall_wmt_residency_stats {
+  obj_handle_t queue;
+  struct WMTMemoryPointer stats_out;
+};
+
 struct unixcall_mtldevice_newheap {
   obj_handle_t device;
   struct WMTConstMemoryPointer info;

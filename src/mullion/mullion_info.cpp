@@ -11,7 +11,7 @@
 namespace mullion {
 
 std::string
-GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel) {
+GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel, bool Metal4) {
   std::string feature_level_text = "UNKNOWN";
   switch (FeatureLevel) {
   case 0x9100:
@@ -45,7 +45,7 @@ GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel) {
     feature_level_text = "12_2";
     break;
   }
-  return str::format("Mullion D3D", ApiVersion, " FL_", feature_level_text, " ", MULLION_VERSION);
+  return str::format("D3DMetal-x86 | D3D", ApiVersion, " FL_", feature_level_text, Metal4 ? " | Metal 4" : " | Metal 3");
 }
 
 WMTMetalVersion

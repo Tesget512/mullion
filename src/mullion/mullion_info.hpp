@@ -5,7 +5,7 @@
 
 namespace mullion {
 
-std::string GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel);
+std::string GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel, bool Metal4 = false);
 
 // the Metal language version shaders are converted for: the newest the system and the GPU have (3.2 from macOS 15 on
 // an Apple GPU), or an older one that mullion.shaderMetalVersion asks for. memory barriers across threadgroups and

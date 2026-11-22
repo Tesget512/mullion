@@ -2444,6 +2444,18 @@ WINEMETAL_API void MTLResidencySet_requestResidency(obj_handle_t residency_set);
 
 WINEMETAL_API void MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_set);
 
+struct WMTFallbackResidencyStats {
+  uint32_t using_fallback;
+  uint32_t heap_count;
+  uint32_t resource_count;
+  uint32_t set_count;
+  uint64_t encoder_binds;
+  uint64_t snapshot_rebuilds;
+};
+STATIC_ASSERT(sizeof(struct WMTFallbackResidencyStats) == 32);
+
+WINEMETAL_API void WMTGetFallbackResidencyStats(obj_handle_t queue, struct WMTFallbackResidencyStats *stats_out);
+
 enum WMTHeapType : uint32_t {
   WMTHeapTypeAutomatic = 0,
   WMTHeapTypePlacement = 1,
@@ -2673,7 +2685,8 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixDeviceMaxThreadsPerThreadgroup, WMTUnixDeviceReport, WMTUnixTextureSparseTailHolds,
        WMTUnixDeviceSparseResidencyInTiles, WMTUnixDeviceNewSpecializedRenderPipeline, WMTUnixBinaryArchiveAdd,
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
-       WMTUnixDeviceSupportsRaytracing, WMTUnixDeviceSupportsRaytracingFromRender, WMTUnixCallCount };
+       WMTUnixDeviceSupportsRaytracing, WMTUnixDeviceSupportsRaytracingFromRender,
+       WMTUnixGetFallbackResidencyStats, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);

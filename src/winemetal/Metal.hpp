@@ -1154,6 +1154,13 @@ public:
   addResidencySet(ResidencySet residency_set) {
     MTLCommandQueue_addResidencySet(handle, residency_set.handle);
   }
+
+  WMTFallbackResidencyStats
+  fallbackResidencyStats() const {
+    WMTFallbackResidencyStats stats{};
+    WMTGetFallbackResidencyStats(handle, &stats);
+    return stats;
+  }
 };
 
 class Function : public Object {};

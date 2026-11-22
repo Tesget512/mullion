@@ -1916,6 +1916,14 @@ MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_set) 
   UNIX_CALL(137, &params);
 }
 
+WINEMETAL_API void
+WMTGetFallbackResidencyStats(obj_handle_t queue, struct WMTFallbackResidencyStats *stats_out) {
+  struct unixcall_wmt_residency_stats params;
+  params.queue = queue;
+  WMT_MEMPTR_SET(params.stats_out, stats_out);
+  UNIX_CALL(WMTUnixGetFallbackResidencyStats, &params);
+}
+
 WINEMETAL_API obj_handle_t
 MTLDevice_newHeap(obj_handle_t device, const struct WMTHeapInfo *info) {
   struct unixcall_mtldevice_newheap params;

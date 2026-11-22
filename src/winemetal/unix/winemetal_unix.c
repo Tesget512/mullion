@@ -206,16 +206,22 @@ _NSAutoreleasePool_alloc_init(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static void clear_cmdbuf_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> cmdbuf);
+
 static NTSTATUS
 _MTLCommandQueue_commandBuffer(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
+  id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->handle;
+  id<MTLCommandBuffer> cmdbuf = nil;
   if (__atomic_load_n(&encoder_errors, __ATOMIC_RELAXED)) {
     MTLCommandBufferDescriptor *descriptor = [[[MTLCommandBufferDescriptor alloc] init] autorelease];
     descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
-    params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBufferWithDescriptor:descriptor];
-    return STATUS_SUCCESS;
+    cmdbuf = [queue commandBufferWithDescriptor:descriptor];
+  } else {
+    cmdbuf = [queue commandBuffer];
   }
-  params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
+  clear_cmdbuf_fallback_residency(queue, cmdbuf);
+  params->ret = (obj_handle_t)cmdbuf;
   return STATUS_SUCCESS;
 }
 
@@ -223,6 +229,7 @@ static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
   id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)params->handle;
+  clear_cmdbuf_fallback_residency([buffer commandQueue], buffer);
   if (test_late_ns) {
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, test_late_ns);
     pthread_mutex_lock(&test_late_mutex);
@@ -569,8 +576,51 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
 }
 
 // Emulated MTLResidencySet snapshot and tracking set for discrete GPUs (e.g. AMD RX 6000) where
-// newResidencySetWithDescriptor returns nil: retains a committed snapshot of heaps/resources and
-// binds them in batches once per Metal 3 command encoder via useHeaps/useResources.
+// newResidencySetWithDescriptor returns nil: maintains an immutable pointer-identity snapshot per
+// set with atomic generation tracking, plus a per-queue merged/deduplicated cache so steady-state
+// Metal 3 encoders execute a single batched useHeaps/useResources call with zero set locks or
+// objc_getAssociatedObject overhead.
+static os_unfair_lock class_kind_lock = OS_UNFAIR_LOCK_INIT;
+struct MullionClassKindEntry {
+  Class cls;
+  int kind;
+};
+static struct MullionClassKindEntry class_kind_cache[16];
+static NSUInteger class_kind_count = 0;
+
+static int
+classify_mtl_allocation(id obj) {
+  Class cls = object_getClass(obj);
+  os_unfair_lock_lock(&class_kind_lock);
+  for (NSUInteger i = 0; i < class_kind_count; i++) {
+    if (class_kind_cache[i].cls == cls) {
+      int kind = class_kind_cache[i].kind;
+      os_unfair_lock_unlock(&class_kind_lock);
+      return kind;
+    }
+  }
+  os_unfair_lock_unlock(&class_kind_lock);
+
+  int kind = [obj conformsToProtocol:@protocol(MTLHeap)] ? 1
+             : ([obj conformsToProtocol:@protocol(MTLResource)] ? 2 : 0);
+
+  os_unfair_lock_lock(&class_kind_lock);
+  BOOL dup = NO;
+  for (NSUInteger i = 0; i < class_kind_count; i++) {
+    if (class_kind_cache[i].cls == cls) {
+      dup = YES;
+      break;
+    }
+  }
+  if (!dup && class_kind_count < 16) {
+    class_kind_cache[class_kind_count].cls = cls;
+    class_kind_cache[class_kind_count].kind = kind;
+    class_kind_count++;
+  }
+  os_unfair_lock_unlock(&class_kind_lock);
+  return kind;
+}
+
 @interface MullionResidencySnapshot : NSObject {
 @public
   id<MTLHeap> *heaps;
@@ -627,6 +677,7 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
   NSHashTable *pending_resources_;
   MullionResidencySnapshot *committed_;
   BOOL dirty_;
+  _Atomic uint64_t generation_;
 }
 - (instancetype)initWithCapacity:(NSUInteger)capacity;
 - (void)addAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count;
@@ -634,6 +685,7 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
 - (void)removeAllAllocations;
 - (void)commit;
 - (void)requestResidency;
+- (uint64_t)generation;
 - (MullionResidencySnapshot *)copySnapshot;
 @end
 
@@ -648,50 +700,80 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
     pending_resources_ = [[NSHashTable alloc] initWithOptions:opts capacity:capacity];
     committed_ = nil;
     dirty_ = YES;
+    atomic_init(&generation_, 1);
   }
   return self;
 }
 
 - (void)addAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count {
   os_unfair_lock_lock(&lock_);
+  BOOL mutated = NO;
   for (NSUInteger i = 0; i < count; i++) {
     id<MTLAllocation> obj = allocations[i];
     if (!obj)
       continue;
-    if ([obj conformsToProtocol:@protocol(MTLHeap)])
-      [pending_heaps_ addObject:(id<MTLHeap>)obj];
-    else if ([obj conformsToProtocol:@protocol(MTLResource)])
-      [pending_resources_ addObject:(id<MTLResource>)obj];
+    int kind = classify_mtl_allocation(obj);
+    if (kind == 1) {
+      if (![pending_heaps_ containsObject:(id<MTLHeap>)obj]) {
+        [pending_heaps_ addObject:(id<MTLHeap>)obj];
+        mutated = YES;
+      }
+    } else if (kind == 2) {
+      if (![pending_resources_ containsObject:(id<MTLResource>)obj]) {
+        [pending_resources_ addObject:(id<MTLResource>)obj];
+        mutated = YES;
+      }
+    }
   }
-  dirty_ = YES;
+  if (mutated) {
+    dirty_ = YES;
+    atomic_fetch_add_explicit(&generation_, 1, memory_order_release);
+  }
   os_unfair_lock_unlock(&lock_);
 }
 
 - (void)removeAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count {
+  MullionResidencySnapshot *old = nil;
   os_unfair_lock_lock(&lock_);
+  BOOL mutated = NO;
   for (NSUInteger i = 0; i < count; i++) {
     id<MTLAllocation> obj = allocations[i];
     if (!obj)
       continue;
-    if ([obj conformsToProtocol:@protocol(MTLHeap)])
-      [pending_heaps_ removeObject:(id<MTLHeap>)obj];
-    else if ([obj conformsToProtocol:@protocol(MTLResource)])
-      [pending_resources_ removeObject:(id<MTLResource>)obj];
+    int kind = classify_mtl_allocation(obj);
+    if (kind == 1) {
+      if ([pending_heaps_ containsObject:(id<MTLHeap>)obj]) {
+        [pending_heaps_ removeObject:(id<MTLHeap>)obj];
+        mutated = YES;
+      }
+    } else if (kind == 2) {
+      if ([pending_resources_ containsObject:(id<MTLResource>)obj]) {
+        [pending_resources_ removeObject:(id<MTLResource>)obj];
+        mutated = YES;
+      }
+    }
   }
-  MullionResidencySnapshot *old = committed_;
-  committed_ = nil;
-  dirty_ = YES;
+  if (mutated) {
+    old = committed_;
+    committed_ = nil;
+    dirty_ = YES;
+    atomic_fetch_add_explicit(&generation_, 1, memory_order_release);
+  }
   os_unfair_lock_unlock(&lock_);
   [old release];
 }
 
 - (void)removeAllAllocations {
+  MullionResidencySnapshot *old = nil;
   os_unfair_lock_lock(&lock_);
-  [pending_heaps_ removeAllObjects];
-  [pending_resources_ removeAllObjects];
-  MullionResidencySnapshot *old = committed_;
-  committed_ = nil;
-  dirty_ = YES;
+  if (pending_heaps_.count || pending_resources_.count) {
+    [pending_heaps_ removeAllObjects];
+    [pending_resources_ removeAllObjects];
+    old = committed_;
+    committed_ = nil;
+    dirty_ = YES;
+    atomic_fetch_add_explicit(&generation_, 1, memory_order_release);
+  }
   os_unfair_lock_unlock(&lock_);
   [old release];
 }
@@ -713,6 +795,10 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
 }
 
 - (void)requestResidency {
+}
+
+- (uint64_t)generation {
+  return atomic_load_explicit(&generation_, memory_order_acquire);
 }
 
 - (MullionResidencySnapshot *)copySnapshot {
@@ -739,28 +825,372 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
 }
 @end
 
-static char fallback_residency_sets_key;
-static os_unfair_lock fallback_queue_sets_lock = OS_UNFAIR_LOCK_INIT;
+enum { kCmdBufResidencySlots = 64 };
+struct MullionCmdBufResidencyEntry {
+  uintptr_t cmdbuf_ptr;
+  uint64_t applied_gen;
+};
 
-static void
-attach_fallback_residency_set(id<MTLCommandQueue> queue, MullionFallbackResidencySet *set) {
-  if (!queue || !set)
+@interface MullionQueueResidencyState : NSObject {
+@private
+  os_unfair_lock lock_;
+  MullionFallbackResidencySet **sets_;
+  uint64_t *last_gens_;
+  NSUInteger set_count_;
+  NSUInteger set_cap_;
+  MullionResidencySnapshot *merged_;
+  uint64_t merged_gen_;
+  struct MullionCmdBufResidencyEntry cmdbuf_slots_[kCmdBufResidencySlots];
+  NSUInteger cmdbuf_cursor_;
+  _Atomic uint64_t encoder_binds_;
+  _Atomic uint64_t snapshot_rebuilds_;
+}
+- (void)addSet:(MullionFallbackResidencySet *)set;
+- (void)clearCommandBuffer:(uintptr_t)cmdbufPtr;
+- (MullionResidencySnapshot *)copyMergedSnapshotForCommandBuffer:(uintptr_t)cmdbufPtr forcePerEncoder:(BOOL)forcePerEncoder;
+- (MullionResidencySnapshot *)copyMergedSnapshot;
+- (void)recordEncoderBind;
+- (void)fillStats:(struct WMTFallbackResidencyStats *)out;
+@end
+
+@implementation MullionQueueResidencyState
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    lock_ = OS_UNFAIR_LOCK_INIT;
+    sets_ = NULL;
+    last_gens_ = NULL;
+    set_count_ = 0;
+    set_cap_ = 0;
+    merged_ = nil;
+    merged_gen_ = 1;
+    memset(cmdbuf_slots_, 0, sizeof(cmdbuf_slots_));
+    cmdbuf_cursor_ = 0;
+    atomic_init(&encoder_binds_, 0);
+    atomic_init(&snapshot_rebuilds_, 0);
+  }
+  return self;
+}
+
+- (void)addSet:(MullionFallbackResidencySet *)set {
+  if (!set)
     return;
-  os_unfair_lock_lock(&fallback_queue_sets_lock);
-  NSArray<MullionFallbackResidencySet *> *existing = objc_getAssociatedObject(queue, &fallback_residency_sets_key);
-  BOOL found = NO;
-  for (MullionFallbackResidencySet *entry in existing) {
-    if (entry == set) {
-      found = YES;
+  MullionResidencySnapshot *old = nil;
+  os_unfair_lock_lock(&lock_);
+  for (NSUInteger i = 0; i < set_count_; i++) {
+    if (sets_[i] == set) {
+      os_unfair_lock_unlock(&lock_);
+      return;
+    }
+  }
+  if (set_count_ == set_cap_) {
+    NSUInteger next_cap = set_cap_ ? set_cap_ * 2 : 4;
+    MullionFallbackResidencySet **next_sets =
+        (MullionFallbackResidencySet **)realloc(sets_, sizeof(MullionFallbackResidencySet *) * next_cap);
+    uint64_t *next_gens = (uint64_t *)realloc(last_gens_, sizeof(uint64_t) * next_cap);
+    if (!next_sets || !next_gens) {
+      if (next_sets)
+        sets_ = next_sets;
+      if (next_gens)
+        last_gens_ = next_gens;
+      os_unfair_lock_unlock(&lock_);
+      return;
+    }
+    sets_ = next_sets;
+    last_gens_ = next_gens;
+    set_cap_ = next_cap;
+  }
+  sets_[set_count_] = [set retain];
+  last_gens_[set_count_] = 0;
+  set_count_++;
+  old = merged_;
+  merged_ = nil;
+  merged_gen_++;
+  os_unfair_lock_unlock(&lock_);
+  [old release];
+}
+
+- (void)clearCommandBuffer:(uintptr_t)cmdbufPtr {
+  if (!cmdbufPtr)
+    return;
+  os_unfair_lock_lock(&lock_);
+  for (NSUInteger i = 0; i < kCmdBufResidencySlots; i++) {
+    if (cmdbuf_slots_[i].cmdbuf_ptr == cmdbufPtr) {
+      cmdbuf_slots_[i].cmdbuf_ptr = 0;
+      cmdbuf_slots_[i].applied_gen = 0;
+    }
+  }
+  os_unfair_lock_unlock(&lock_);
+}
+
+- (BOOL)_recordCmdBufUnderLock:(uintptr_t)cmdbufPtr gen:(uint64_t)gen {
+  NSUInteger empty_idx = kCmdBufResidencySlots;
+  for (NSUInteger i = 0; i < kCmdBufResidencySlots; i++) {
+    if (cmdbuf_slots_[i].cmdbuf_ptr == cmdbufPtr) {
+      if (cmdbuf_slots_[i].applied_gen == gen)
+        return NO;
+      cmdbuf_slots_[i].applied_gen = gen;
+      return YES;
+    }
+    if (empty_idx == kCmdBufResidencySlots && cmdbuf_slots_[i].cmdbuf_ptr == 0)
+      empty_idx = i;
+  }
+  NSUInteger target = (empty_idx < kCmdBufResidencySlots) ? empty_idx : (cmdbuf_cursor_++ % kCmdBufResidencySlots);
+  cmdbuf_slots_[target].cmdbuf_ptr = cmdbufPtr;
+  cmdbuf_slots_[target].applied_gen = gen;
+  return YES;
+}
+
+- (MullionResidencySnapshot *)copyMergedSnapshotForCommandBuffer:(uintptr_t)cmdbufPtr
+                                                 forcePerEncoder:(BOOL)forcePerEncoder {
+  os_unfair_lock_lock(&lock_);
+  if (set_count_ == 0) {
+    os_unfair_lock_unlock(&lock_);
+    return nil;
+  }
+  if (set_count_ == 1) {
+    MullionFallbackResidencySet *single = sets_[0];
+    uint64_t gen = [single generation];
+    if (merged_ && last_gens_[0] == gen) {
+      if (!forcePerEncoder && cmdbufPtr && ![self _recordCmdBufUnderLock:cmdbufPtr gen:merged_gen_]) {
+        os_unfair_lock_unlock(&lock_);
+        return nil;
+      }
+      MullionResidencySnapshot *hit = [merged_ retain];
+      os_unfair_lock_unlock(&lock_);
+      return hit;
+    }
+    [single retain];
+    os_unfair_lock_unlock(&lock_);
+    MullionResidencySnapshot *fresh = [single copySnapshot];
+    [single release];
+    MullionResidencySnapshot *old = nil;
+    os_unfair_lock_lock(&lock_);
+    if (set_count_ == 1 && sets_[0] == single) {
+      old = merged_;
+      merged_ = [fresh retain];
+      last_gens_[0] = gen;
+      merged_gen_++;
+      atomic_fetch_add_explicit(&snapshot_rebuilds_, 1, memory_order_relaxed);
+      if (!forcePerEncoder && cmdbufPtr && fresh)
+        [self _recordCmdBufUnderLock:cmdbufPtr gen:merged_gen_];
+    }
+    os_unfair_lock_unlock(&lock_);
+    [old release];
+    return fresh;
+  }
+
+  BOOL changed = (merged_ == nil);
+  for (NSUInteger i = 0; i < set_count_; i++) {
+    if ([sets_[i] generation] != last_gens_[i]) {
+      changed = YES;
       break;
     }
   }
-  if (!found) {
-    NSArray<MullionFallbackResidencySet *> *updated =
-        existing ? [existing arrayByAddingObject:set] : [NSArray arrayWithObject:set];
-    objc_setAssociatedObject(queue, &fallback_residency_sets_key, updated, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if (!changed) {
+    if (!forcePerEncoder && cmdbufPtr && ![self _recordCmdBufUnderLock:cmdbufPtr gen:merged_gen_]) {
+      os_unfair_lock_unlock(&lock_);
+      return nil;
+    }
+    MullionResidencySnapshot *hit = [merged_ retain];
+    os_unfair_lock_unlock(&lock_);
+    return hit;
   }
-  os_unfair_lock_unlock(&fallback_queue_sets_lock);
+
+  NSUInteger count = set_count_;
+  MullionFallbackResidencySet **local_sets =
+      (MullionFallbackResidencySet **)malloc(sizeof(MullionFallbackResidencySet *) * count);
+  uint64_t *local_gens = (uint64_t *)malloc(sizeof(uint64_t) * count);
+  if (!local_sets || !local_gens) {
+    free(local_sets);
+    free(local_gens);
+    os_unfair_lock_unlock(&lock_);
+    return nil;
+  }
+  for (NSUInteger i = 0; i < count; i++) {
+    local_sets[i] = [sets_[i] retain];
+    local_gens[i] = [local_sets[i] generation];
+  }
+  os_unfair_lock_unlock(&lock_);
+
+  NSPointerFunctionsOptions opts =
+      NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory;
+  NSHashTable *merged_heaps = [[NSHashTable alloc] initWithOptions:opts capacity:64];
+  NSHashTable *merged_resources = [[NSHashTable alloc] initWithOptions:opts capacity:256];
+  for (NSUInteger i = 0; i < count; i++) {
+    MullionResidencySnapshot *s = [local_sets[i] copySnapshot];
+    if (s) {
+      for (NSUInteger j = 0; j < s->heap_count; j++)
+        [merged_heaps addObject:s->heaps[j]];
+      for (NSUInteger j = 0; j < s->resource_count; j++)
+        [merged_resources addObject:s->resources[j]];
+      [s release];
+    }
+    [local_sets[i] release];
+  }
+  free(local_sets);
+
+  MullionResidencySnapshot *fresh =
+      [[MullionResidencySnapshot alloc] initWithHeaps:merged_heaps resources:merged_resources];
+  [merged_heaps release];
+  [merged_resources release];
+
+  MullionResidencySnapshot *old = nil;
+  os_unfair_lock_lock(&lock_);
+  if (set_count_ == count) {
+    for (NSUInteger i = 0; i < count; i++)
+      last_gens_[i] = local_gens[i];
+    old = merged_;
+    merged_ = [fresh retain];
+    merged_gen_++;
+    atomic_fetch_add_explicit(&snapshot_rebuilds_, 1, memory_order_relaxed);
+    if (!forcePerEncoder && cmdbufPtr && fresh)
+      [self _recordCmdBufUnderLock:cmdbufPtr gen:merged_gen_];
+  }
+  os_unfair_lock_unlock(&lock_);
+  [old release];
+  free(local_gens);
+  return fresh;
+}
+
+- (MullionResidencySnapshot *)copyMergedSnapshot {
+  return [self copyMergedSnapshotForCommandBuffer:0 forcePerEncoder:YES];
+}
+
+- (void)recordEncoderBind {
+  atomic_fetch_add_explicit(&encoder_binds_, 1, memory_order_relaxed);
+}
+
+- (void)fillStats:(struct WMTFallbackResidencyStats *)out {
+  os_unfair_lock_lock(&lock_);
+  out->using_fallback = (set_count_ > 0) ? 1u : 0u;
+  out->set_count = (uint32_t)set_count_;
+  out->heap_count = merged_ ? (uint32_t)merged_->heap_count : 0u;
+  out->resource_count = merged_ ? (uint32_t)merged_->resource_count : 0u;
+  os_unfair_lock_unlock(&lock_);
+  out->encoder_binds = atomic_load_explicit(&encoder_binds_, memory_order_relaxed);
+  out->snapshot_rebuilds = atomic_load_explicit(&snapshot_rebuilds_, memory_order_relaxed);
+}
+
+- (void)dealloc {
+  for (NSUInteger i = 0; i < set_count_; i++)
+    [sets_[i] release];
+  free(sets_);
+  free(last_gens_);
+  [merged_ release];
+  [super dealloc];
+}
+@end
+
+enum { kMaxCachedQueueStates = 32 };
+struct MullionQueueCacheSlot {
+  uintptr_t queue_ptr;
+  MullionQueueResidencyState *state;
+};
+static os_unfair_lock queue_cache_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock queue_assoc_lock = OS_UNFAIR_LOCK_INIT;
+static struct MullionQueueCacheSlot queue_state_cache[kMaxCachedQueueStates];
+static char fallback_queue_state_key;
+static char fallback_queue_sentinel_key;
+
+@interface MullionQueueDeathSentinel : NSObject {
+@public
+  uintptr_t queue_ptr_;
+}
+- (instancetype)initWithQueuePtr:(uintptr_t)queue_ptr;
+@end
+
+@implementation MullionQueueDeathSentinel
+- (instancetype)initWithQueuePtr:(uintptr_t)queue_ptr {
+  self = [super init];
+  if (self)
+    queue_ptr_ = queue_ptr;
+  return self;
+}
+
+- (void)dealloc {
+  MullionQueueResidencyState *victim = nil;
+  os_unfair_lock_lock(&queue_cache_lock);
+  for (NSUInteger i = 0; i < kMaxCachedQueueStates; i++) {
+    if (queue_state_cache[i].queue_ptr == queue_ptr_) {
+      queue_state_cache[i].queue_ptr = 0;
+      victim = queue_state_cache[i].state;
+      queue_state_cache[i].state = nil;
+      break;
+    }
+  }
+  os_unfair_lock_unlock(&queue_cache_lock);
+  [victim release];
+  [super dealloc];
+}
+@end
+
+static MullionQueueResidencyState *
+get_queue_residency_state(id<MTLCommandQueue> queue, BOOL create) {
+  if (!queue)
+    return nil;
+  uintptr_t qp = (uintptr_t)queue;
+  os_unfair_lock_lock(&queue_cache_lock);
+  for (NSUInteger i = 0; i < kMaxCachedQueueStates; i++) {
+    if (queue_state_cache[i].queue_ptr == qp && queue_state_cache[i].state) {
+      MullionQueueResidencyState *hit = [queue_state_cache[i].state retain];
+      os_unfair_lock_unlock(&queue_cache_lock);
+      return hit;
+    }
+  }
+  os_unfair_lock_unlock(&queue_cache_lock);
+
+  os_unfair_lock_lock(&queue_assoc_lock);
+  MullionQueueResidencyState *state = objc_getAssociatedObject(queue, &fallback_queue_state_key);
+  if (state) {
+    [state retain];
+    os_unfair_lock_unlock(&queue_assoc_lock);
+    return state;
+  }
+  if (!create) {
+    os_unfair_lock_unlock(&queue_assoc_lock);
+    return nil;
+  }
+
+  state = [[MullionQueueResidencyState alloc] init];
+  objc_setAssociatedObject(queue, &fallback_queue_state_key, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+  BOOL cached = NO;
+  os_unfair_lock_lock(&queue_cache_lock);
+  for (NSUInteger i = 0; i < kMaxCachedQueueStates; i++) {
+    if (queue_state_cache[i].queue_ptr == 0) {
+      queue_state_cache[i].queue_ptr = qp;
+      queue_state_cache[i].state = [state retain];
+      cached = YES;
+      break;
+    }
+  }
+  os_unfair_lock_unlock(&queue_cache_lock);
+  if (cached) {
+    MullionQueueDeathSentinel *sentinel = [[MullionQueueDeathSentinel alloc] initWithQueuePtr:qp];
+    objc_setAssociatedObject(queue, &fallback_queue_sentinel_key, sentinel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [sentinel release];
+  }
+  os_unfair_lock_unlock(&queue_assoc_lock);
+  return state;
+}
+
+static void
+attach_fallback_residency_set(id<MTLCommandQueue> queue, MullionFallbackResidencySet *set) {
+  MullionQueueResidencyState *state = get_queue_residency_state(queue, YES);
+  [state addSet:set];
+  [state release];
+}
+
+static void
+clear_cmdbuf_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> cmdbuf) {
+  if (!queue || !cmdbuf)
+    return;
+  MullionQueueResidencyState *state = get_queue_residency_state(queue, NO);
+  if (state) {
+    [state clearCommandBuffer:(uintptr_t)cmdbuf];
+    [state release];
+  }
 }
 
 static void
@@ -768,17 +1198,17 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
   if (!cmdbuf || !encoder)
     return;
   id<MTLCommandQueue> queue = [cmdbuf commandQueue];
-  if (!queue)
+  MullionQueueResidencyState *state = get_queue_residency_state(queue, NO);
+  if (!state)
     return;
-  os_unfair_lock_lock(&fallback_queue_sets_lock);
-  NSArray<MullionFallbackResidencySet *> *sets = [objc_getAssociatedObject(queue, &fallback_residency_sets_key) retain];
-  os_unfair_lock_unlock(&fallback_queue_sets_lock);
-  if (!sets)
-    return;
-  for (MullionFallbackResidencySet *set in sets) {
-    MullionResidencySnapshot *snap = [set copySnapshot];
-    if (!snap)
-      continue;
+  static int force_per_encoder = -1;
+  if (force_per_encoder < 0) {
+    const char *env = getenv("MULLION_RESIDENCY_PER_ENCODER");
+    force_per_encoder = (env && strcmp(env, "1") == 0) ? 1 : 0;
+  }
+  MullionResidencySnapshot *snap =
+      [state copyMergedSnapshotForCommandBuffer:(uintptr_t)cmdbuf forcePerEncoder:(force_per_encoder == 1)];
+  if (snap) {
     if (kind == 0) {
       id<MTLRenderCommandEncoder> render = (id<MTLRenderCommandEncoder>)encoder;
       MTLRenderStages stages =
@@ -793,7 +1223,7 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
     } else if (kind == 1) {
       id<MTLComputeCommandEncoder> compute = (id<MTLComputeCommandEncoder>)encoder;
       if (snap->heap_count)
-        [compute useHeaps:snap->heaps count:snap->heap_count];
+        [compute useHeaps:snap->heap_count ? snap->heaps : NULL count:snap->heap_count];
       if (snap->resource_count)
         [compute useResources:snap->resources
                         count:snap->resource_count
@@ -801,15 +1231,32 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
     } else {
       id<MTLAccelerationStructureCommandEncoder> accel = (id<MTLAccelerationStructureCommandEncoder>)encoder;
       if (snap->heap_count)
-        [accel useHeaps:snap->heaps count:snap->heap_count];
+        [accel useHeaps:snap->heap_count ? snap->heaps : NULL count:snap->heap_count];
       if (snap->resource_count)
         [accel useResources:snap->resources
                       count:snap->resource_count
                       usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
     }
+    [state recordEncoderBind];
     [snap release];
   }
-  [sets release];
+  [state release];
+}
+
+static NTSTATUS
+_WMTGetFallbackResidencyStats(void *obj) {
+  struct unixcall_wmt_residency_stats *params = obj;
+  struct WMTFallbackResidencyStats *out = params->stats_out.ptr;
+  if (!out)
+    return STATUS_SUCCESS;
+  memset(out, 0, sizeof(*out));
+  id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->queue;
+  MullionQueueResidencyState *state = get_queue_residency_state(queue, NO);
+  if (state) {
+    [state fillStats:out];
+    [state release];
+  }
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -857,6 +1304,9 @@ SamplesVertexStage(const struct WMTSampleBufferAttachmentInfo *sample) {
 - (void)emitOnEncoder:(id<MTLCommandEncoder>)encoder;
 @end
 
+static const char pending_counter_samples_key;
+static atomic_uint pending_counter_samples_active = 0;
+
 @implementation MullionPendingCounterSamples
 - (instancetype)init {
   self = [super init];
@@ -865,10 +1315,12 @@ SamplesVertexStage(const struct WMTSampleBufferAttachmentInfo *sample) {
     _indices = NULL;
     _count = 0;
     _capacity = 0;
+    atomic_fetch_add_explicit(&pending_counter_samples_active, 1, memory_order_acq_rel);
   }
   return self;
 }
 - (void)dealloc {
+  atomic_fetch_sub_explicit(&pending_counter_samples_active, 1, memory_order_acq_rel);
   [_buffers release];
   free(_indices);
   [super dealloc];
@@ -896,8 +1348,6 @@ SamplesVertexStage(const struct WMTSampleBufferAttachmentInfo *sample) {
   }
 }
 @end
-
-static const char pending_counter_samples_key;
 
 static void
 attach_end_sample(id<MTLCommandEncoder> encoder, id<MTLCounterSampleBuffer> sb, NSUInteger index) {
@@ -1005,10 +1455,12 @@ static NTSTATUS
 _MTLCommandEncoder_endEncoding(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
   id<MTLCommandEncoder> encoder = (id<MTLCommandEncoder>)params->handle;
-  MullionPendingCounterSamples *pending = objc_getAssociatedObject(encoder, &pending_counter_samples_key);
-  if (pending) {
-    [pending emitOnEncoder:encoder];
-    objc_setAssociatedObject(encoder, &pending_counter_samples_key, nil, OBJC_ASSOCIATION_ASSIGN);
+  if (atomic_load_explicit(&pending_counter_samples_active, memory_order_acquire) != 0) {
+    MullionPendingCounterSamples *pending = objc_getAssociatedObject(encoder, &pending_counter_samples_key);
+    if (pending) {
+      [pending emitOnEncoder:encoder];
+      objc_setAssociatedObject(encoder, &pending_counter_samples_key, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
   }
   [encoder endEncoding];
   return STATUS_SUCCESS;
@@ -8135,6 +8587,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLResidencySet_requestResidency,
     &_MTLDevice_supportsRaytracing,
     &_MTLDevice_supportsRaytracingFromRender,
+    &_WMTGetFallbackResidencyStats,
 };
 
 #ifndef MULLION_NATIVE
@@ -8358,6 +8811,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLResidencySet_requestResidency,
     &_MTLDevice_supportsRaytracing,
     &_MTLDevice_supportsRaytracingFromRender,
+    &_WMTGetFallbackResidencyStats,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
                "32-bit bridge call count");

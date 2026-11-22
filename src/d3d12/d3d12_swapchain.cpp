@@ -35,8 +35,10 @@
 #include "util_hotpatch.h"
 #include "config/config.hpp"
 #include "util_env.hpp"
+#include <algorithm>
 #include <bit>
 #include <cfloat>
+#include <cstdio>
 #include <limits>
 
 /**
@@ -146,6 +148,13 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   Rc<SpatialScaler> metalfx_scaler_;
   WMT::Reference<WMT::Texture> upscaled_;
   HUDState hud;
+  D3D12_FEATURE_DATA_D3D12_OPTIONS5 dxr_opts_{};
+  bool has_uma_ = false;
+  double vram_budget_mb_ = 0.0;
+  bool supports_metalfx_spatial_ = false;
+  bool supports_metalfx_temporal_ = false;
+  bool nvext_requested_ = false;
+  bool native_residency_ = false;
   double init_refresh_rate_ = DBL_MAX;
   int preferred_max_frame_rate = 0;
   ModeSetGuard modeset_guard_;
@@ -242,7 +251,26 @@ public:
       init_refresh_rate_ = (double)current_mode.refreshRate.numerator / (double)current_mode.refreshRate.denominator;
     }
 
-    hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
+    hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel(), device_->UsesMetal4()));
+    device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &dxr_opts_, sizeof(dxr_opts_));
+    {
+      auto mtl_dev = pDevice->GetMTLDevice();
+      has_uma_ = mtl_dev.hasUnifiedMemory();
+      vram_budget_mb_ = double(mtl_dev.recommendedMaxWorkingSetSize()) / (1024.0 * 1024.0);
+      supports_metalfx_spatial_ = mtl_dev.supportsFXSpatialScaler();
+      supports_metalfx_temporal_ = mtl_dev.supportsFXTemporalScaler();
+      native_residency_ = pDevice->UsesMetal4() || mtl_dev.supportsFamily(WMTGPUFamilyApple7);
+      auto nv_env = env::getEnvVar("MULLION_ENABLE_NVEXT");
+      if (nv_env.empty())
+        nv_env = env::getEnvVar("D3DM_ENABLE_METALFX");
+      if (nv_env == "1" || nv_env == "0") {
+        nvext_requested_ = (nv_env == "1");
+      } else {
+        auto vendor = config.getOption<std::string>("dxgi.customVendorId");
+        std::transform(vendor.begin(), vendor.end(), vendor.begin(), [](unsigned char c) { return std::tolower(c); });
+        nvext_requested_ = (vendor == "10de" || vendor == "0x10de");
+      }
+    }
 
     backbuffer_desc_ = D3D12_RESOURCE_DESC{
         .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -927,6 +955,59 @@ public:
 
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
+    if (double avg_fps = 0.0, avg_frame_ms = 0.0; hud.shouldUpdate(avg_fps, avg_frame_ms)) {
+      hud.begin();
+      auto qstats = queue_->GetHudStats();
+      double alloc_mb = double(device_->GetMTLDevice().currentAllocatedSize()) / (1024.0 * 1024.0);
+
+      char gpu_buf[32];
+      if (qstats.gpu_time_valid)
+        std::snprintf(gpu_buf, sizeof(gpu_buf), "%.2f ms", qstats.gpu_frame_ms);
+      else
+        std::snprintf(gpu_buf, sizeof(gpu_buf), "--");
+
+      char line1[96];
+      std::snprintf(line1, sizeof(line1), "FPS: %.1f (%.2f ms) | GPU: %s", avg_fps, avg_frame_ms, gpu_buf);
+      hud.printLine(line1);
+
+      char line2[112];
+      std::snprintf(
+          line2, sizeof(line2), "VRAM: %.0f/%.0f MB (%s) | PSO: %lluH/%lluM",
+          alloc_mb, vram_budget_mb_, has_uma_ ? "UMA" : "Non-UMA",
+          static_cast<unsigned long long>(device_->ArchiveHits()),
+          static_cast<unsigned long long>(device_->ArchiveMisses())
+      );
+      hud.printLine(line2);
+
+      char res_buf[48];
+      if (qstats.using_fallback_residency || !native_residency_) {
+        std::snprintf(
+            res_buf, sizeof(res_buf), "Batched(%lluR/%lluH)",
+            static_cast<unsigned long long>(qstats.residency_resources),
+            static_cast<unsigned long long>(qstats.residency_heaps)
+        );
+      } else {
+        std::snprintf(res_buf, sizeof(res_buf), "Native");
+      }
+
+      char mfx_buf[32];
+      if (metalfx_) {
+        std::snprintf(mfx_buf, sizeof(mfx_buf), "Spatial %.1fx", scale_factor);
+      } else if (nvext_requested_) {
+        std::snprintf(mfx_buf, sizeof(mfx_buf), supports_metalfx_temporal_ ? "DLSS->MFX" : "DLSS->Off");
+      } else {
+        std::snprintf(mfx_buf, sizeof(mfx_buf), supports_metalfx_spatial_ ? "Ready" : "Off");
+      }
+
+      const char *dxr_str = dxr_opts_.RaytracingTier == D3D12_RAYTRACING_TIER_1_1   ? "T1.1"
+                            : dxr_opts_.RaytracingTier == D3D12_RAYTRACING_TIER_1_0 ? "T1.0"
+                                                                                    : "Off";
+
+      char line3[128];
+      std::snprintf(line3, sizeof(line3), "Res: %s | MetalFX: %s | DXR: %s", res_buf, mfx_buf, dxr_str);
+      hud.printLine(line3);
+      hud.end();
+    }
     if (began) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       diag::LatencyPresented(present_semaphore_);

@@ -164,6 +164,15 @@ public:
 
 extern const std::string dump_frames;
 
+struct D3D12CommandQueueHudStats {
+  double gpu_frame_ms = 0.0;
+  bool gpu_time_valid = false;
+  bool using_fallback_residency = false;
+  uint64_t residency_resources = 0;
+  uint64_t residency_heaps = 0;
+  uint64_t residency_rebuilds = 0;
+};
+
 class MTLD3D12CommandQueue : public ID3D12CommandQueue {
 public:
   // `swapchain` owns the presenter and what it draws with: a present the queue holds back keeps it. `copies` take
@@ -174,6 +183,7 @@ public:
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
       std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {}
   ) = 0;
+  virtual D3D12CommandQueueHudStats GetHudStats() = 0;
 };
 
 // dxgiformat.h of the toolchain ends before the sampler feedback formats
@@ -770,8 +780,11 @@ public:
     info.binary_archives_for_lookup.set(archives.data());
     info.num_binary_archives_for_lookup = archives.size();
     info.fail_on_binary_archive_miss = true;
-    if (auto found = make(info, error))
+    if (auto found = make(info, error)) {
+      archive_hits_.fetch_add(1, std::memory_order_relaxed);
       return found;
+    }
+    archive_misses_.fetch_add(1, std::memory_order_relaxed);
     // Compiling the miss with the same archives can make Metal release a binary entry twice at teardown.
     info.fail_on_binary_archive_miss = false;
     info.num_binary_archives_for_lookup = 0;
@@ -783,6 +796,10 @@ public:
       ArchivePipeline(made, pipeline);
     return made;
   }
+  uint64_t ArchiveHits() const { return archive_hits_.load(std::memory_order_relaxed); }
+  uint64_t ArchiveMisses() const { return archive_misses_.load(std::memory_order_relaxed); }
+  mutable std::atomic_uint64_t archive_hits_{0};
+  mutable std::atomic_uint64_t archive_misses_{0};
   // the device's archive in shards, the last one added to, opened when the first pipeline is made; none without a
   // shader cache (ShaderCacheDirectory)
   virtual std::span<const obj_handle_t> PipelineArchives() = 0;

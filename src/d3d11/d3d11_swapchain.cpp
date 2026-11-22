@@ -937,7 +937,13 @@ public:
   };
 
   void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
+    if (!hud.extendedEnabled())
+      return;
+    double avg_fps = 0.0, avg_frame_ms = 0.0;
+    if (!hud.shouldUpdate(avg_fps, avg_frame_ms))
+      return;
     hud.begin();
+    hud.printLine(std::format("FPS: {:.1f} ({:.2f} ms)", avg_fps, avg_frame_ms));
     auto &frame = statistics.at(frame_id - 1); // show the previous one frame statistics
     auto &average = statistics.average();
     hud.printLine(std::format(

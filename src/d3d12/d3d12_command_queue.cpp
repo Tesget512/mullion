@@ -34,6 +34,7 @@
 #include "mullion_command_constants.hpp"
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -751,6 +752,9 @@ private:
   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
   std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
+  std::chrono::steady_clock::time_point last_hud_gpu_sample_{};
+  std::atomic<double> hud_gpu_ms_ema_{0.0};
+  std::atomic_bool hud_gpu_ms_valid_{false};
 
   std::shared_ptr<GPURecordTotals> record_totals_;
   std::shared_ptr<GPURecordChecks> own_checks_;
@@ -898,14 +902,26 @@ private:
       }
       Trace("waits for command buffer ", internal_seq);
       Watched(internal_seq);
+      static const bool hud_gpu_sample_enabled =
+          (env::getEnvVar("MTL_HUD_ENABLED") == "1" || env::getEnvVar("MULLION_HUD_LOG") == "1") &&
+          env::getEnvVar("MULLION_HUD_EXTENDED") != "0";
+      bool sample_hud_gpu = false;
+      if (hud_gpu_sample_enabled) {
+        auto now = std::chrono::steady_clock::now();
+        if (last_hud_gpu_sample_ == std::chrono::steady_clock::time_point{} ||
+            now - last_hud_gpu_sample_ >= std::chrono::milliseconds(200)) {
+          sample_hud_gpu = true;
+          last_hud_gpu_sample_ = now;
+        }
+      }
       // Metal 4: the queue's event says the work is done; its feedback may come later, and only what reads it now
       // waits for it here: the profile, for its GPU times, and a dumped frame, for its status
       // Metal 3: the slot's event likewise, unless what is read now needs Metal to have completed the buffer: the
       // profile's GPU times, its counter samples (resolveCounterRange), or a dumped frame's status
       if constexpr (Metal4)
-        profile_ || inflight.settles ? inflight.cmdbuf.waitUntilCompleted() : inflight.cmdbuf.waitForGPU();
+        (profile_ || inflight.settles || sample_hud_gpu) ? inflight.cmdbuf.waitUntilCompleted() : inflight.cmdbuf.waitForGPU();
       else if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-        if (profile_ || !inflight.signals || inflight.samples || inflight.settles)
+        if (profile_ || !inflight.signals || inflight.samples || inflight.settles || sample_hud_gpu)
           inflight.cmdbuf.waitUntilCompleted();
         else
           inflight.cmdbuf.waitUntilSignaled(slot_events_[internal_seq % kCommandQueueSize], internal_seq);
@@ -942,6 +958,17 @@ private:
                                ", base vertex ", most->words[3], ", start instance ", most->words[4]));
         }
         device_->LoseDevice();
+      }
+      if (sample_hud_gpu && status != WMTCommandBufferStatusError) {
+        uint64_t gpu_start = inflight.cmdbuf.gpuStartTime();
+        uint64_t gpu_end = inflight.cmdbuf.gpuEndTime();
+        if (gpu_end > gpu_start) {
+          double sample_ms = double(gpu_end - gpu_start) / 1'000'000.0;
+          double prev = hud_gpu_ms_ema_.load(std::memory_order_relaxed);
+          bool had = hud_gpu_ms_valid_.load(std::memory_order_relaxed);
+          hud_gpu_ms_ema_.store(had ? (prev * 0.75 + sample_ms * 0.25) : sample_ms, std::memory_order_relaxed);
+          hud_gpu_ms_valid_.store(true, std::memory_order_release);
+        }
       }
 
       std::vector<uint64_t> clock(profile_ && profile_->buffers[internal_seq % kCommandQueueSize].samples
@@ -2720,6 +2747,22 @@ public:
     if (hWnd == GetDesktopWindow())
       return FAIL(E_ACCESSDENIED);
     return mullion::CreateSwapChain(pFactory, device_, this, hWnd, pDesc, pFullscreenDesc, ppSwapChain);
+  }
+
+  D3D12CommandQueueHudStats
+  GetHudStats() override {
+    D3D12CommandQueueHudStats stats{};
+    stats.gpu_time_valid = hud_gpu_ms_valid_.load(std::memory_order_acquire);
+    stats.gpu_frame_ms = hud_gpu_ms_ema_.load(std::memory_order_relaxed);
+    if constexpr (!Metal4) {
+      auto res = queue_.fallbackResidencyStats();
+      stats.using_fallback_residency =
+          res.using_fallback != 0 || !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7);
+      stats.residency_resources = res.resource_count;
+      stats.residency_heaps = res.heap_count;
+      stats.residency_rebuilds = res.snapshot_rebuilds;
+    }
+    return stats;
   }
 
   // the presents the queue holds back keep their swap chains: they are run first, unless the queue waits for a fence,
