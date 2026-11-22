@@ -120,7 +120,12 @@ _MTLDevice_recommendedMaxWorkingSetSize(void *obj) {
 static NTSTATUS
 _MTLDevice_currentAllocatedSize(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle currentAllocatedSize];
+  uint64_t size = [(id<MTLDevice>)params->handle currentAllocatedSize];
+  /* AMDRadeonX6000MTLDriver on macOS 26 can underflow currentAllocatedSize below 0 when
+   * allocations are repeatedly created and released, wrapping to ~(uint64_t)0. */
+  if ((int64_t)size < 0)
+    size = 0;
+  params->ret = size;
   return STATUS_SUCCESS;
 }
 
@@ -402,8 +407,10 @@ fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info)
   if (info->usage & WMTTextureUsageLossyCompression)
     desc.compressionType = MTLTextureCompressionTypeLossy;
   desc.resourceOptions = (MTLResourceOptions)info->options;
-  if (@available(macOS 26.0, *))
-    desc.placementSparsePageSize = (MTLSparsePageSize)info->placement_sparse_page_size;
+  if (@available(macOS 26.0, *)) {
+    if (info->placement_sparse_page_size)
+      desc.placementSparsePageSize = (MTLSparsePageSize)info->placement_sparse_page_size;
+  }
 };
 
 void
@@ -561,11 +568,258 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// Emulated MTLResidencySet snapshot and tracking set for discrete GPUs (e.g. AMD RX 6000) where
+// newResidencySetWithDescriptor returns nil: retains a committed snapshot of heaps/resources and
+// binds them in batches once per Metal 3 command encoder via useHeaps/useResources.
+@interface MullionResidencySnapshot : NSObject {
+@public
+  id<MTLHeap> *heaps;
+  NSUInteger heap_count;
+  id<MTLResource> *resources;
+  NSUInteger resource_count;
+}
+- (instancetype)initWithHeaps:(NSHashTable *)heaps resources:(NSHashTable *)resources;
+@end
+
+@implementation MullionResidencySnapshot
+- (instancetype)initWithHeaps:(NSHashTable *)heapTable resources:(NSHashTable *)resourceTable {
+  self = [super init];
+  if (self) {
+    NSUInteger hc = heapTable.count;
+    NSUInteger rc = resourceTable.count;
+    if (hc) {
+      heaps = (id<MTLHeap> *)malloc(sizeof(id<MTLHeap>) * hc);
+      if (heaps) {
+        NSUInteger i = 0;
+        for (id<MTLHeap> h in heapTable)
+          heaps[i++] = [h retain];
+        heap_count = i;
+      }
+    }
+    if (rc) {
+      resources = (id<MTLResource> *)malloc(sizeof(id<MTLResource>) * rc);
+      if (resources) {
+        NSUInteger i = 0;
+        for (id<MTLResource> r in resourceTable)
+          resources[i++] = [r retain];
+        resource_count = i;
+      }
+    }
+  }
+  return self;
+}
+
+- (void)dealloc {
+  for (NSUInteger i = 0; i < heap_count; i++)
+    [heaps[i] release];
+  free(heaps);
+  for (NSUInteger i = 0; i < resource_count; i++)
+    [resources[i] release];
+  free(resources);
+  [super dealloc];
+}
+@end
+
+@interface MullionFallbackResidencySet : NSObject {
+@private
+  os_unfair_lock lock_;
+  NSHashTable *pending_heaps_;
+  NSHashTable *pending_resources_;
+  MullionResidencySnapshot *committed_;
+  BOOL dirty_;
+}
+- (instancetype)initWithCapacity:(NSUInteger)capacity;
+- (void)addAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count;
+- (void)removeAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count;
+- (void)removeAllAllocations;
+- (void)commit;
+- (void)requestResidency;
+- (MullionResidencySnapshot *)copySnapshot;
+@end
+
+@implementation MullionFallbackResidencySet
+- (instancetype)initWithCapacity:(NSUInteger)capacity {
+  self = [super init];
+  if (self) {
+    lock_ = OS_UNFAIR_LOCK_INIT;
+    NSPointerFunctionsOptions opts =
+        NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory;
+    pending_heaps_ = [[NSHashTable alloc] initWithOptions:opts capacity:64];
+    pending_resources_ = [[NSHashTable alloc] initWithOptions:opts capacity:capacity];
+    committed_ = nil;
+    dirty_ = YES;
+  }
+  return self;
+}
+
+- (void)addAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count {
+  os_unfair_lock_lock(&lock_);
+  for (NSUInteger i = 0; i < count; i++) {
+    id<MTLAllocation> obj = allocations[i];
+    if (!obj)
+      continue;
+    if ([obj conformsToProtocol:@protocol(MTLHeap)])
+      [pending_heaps_ addObject:(id<MTLHeap>)obj];
+    else if ([obj conformsToProtocol:@protocol(MTLResource)])
+      [pending_resources_ addObject:(id<MTLResource>)obj];
+  }
+  dirty_ = YES;
+  os_unfair_lock_unlock(&lock_);
+}
+
+- (void)removeAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count {
+  os_unfair_lock_lock(&lock_);
+  for (NSUInteger i = 0; i < count; i++) {
+    id<MTLAllocation> obj = allocations[i];
+    if (!obj)
+      continue;
+    if ([obj conformsToProtocol:@protocol(MTLHeap)])
+      [pending_heaps_ removeObject:(id<MTLHeap>)obj];
+    else if ([obj conformsToProtocol:@protocol(MTLResource)])
+      [pending_resources_ removeObject:(id<MTLResource>)obj];
+  }
+  MullionResidencySnapshot *old = committed_;
+  committed_ = nil;
+  dirty_ = YES;
+  os_unfair_lock_unlock(&lock_);
+  [old release];
+}
+
+- (void)removeAllAllocations {
+  os_unfair_lock_lock(&lock_);
+  [pending_heaps_ removeAllObjects];
+  [pending_resources_ removeAllObjects];
+  MullionResidencySnapshot *old = committed_;
+  committed_ = nil;
+  dirty_ = YES;
+  os_unfair_lock_unlock(&lock_);
+  [old release];
+}
+
+- (void)commit {
+  MullionResidencySnapshot *old = nil;
+  os_unfair_lock_lock(&lock_);
+  if (!dirty_ && committed_) {
+    os_unfair_lock_unlock(&lock_);
+    return;
+  }
+  MullionResidencySnapshot *fresh =
+      [[MullionResidencySnapshot alloc] initWithHeaps:pending_heaps_ resources:pending_resources_];
+  old = committed_;
+  committed_ = fresh;
+  dirty_ = NO;
+  os_unfair_lock_unlock(&lock_);
+  [old release];
+}
+
+- (void)requestResidency {
+}
+
+- (MullionResidencySnapshot *)copySnapshot {
+  MullionResidencySnapshot *old = nil;
+  os_unfair_lock_lock(&lock_);
+  if (dirty_ || !committed_) {
+    MullionResidencySnapshot *fresh =
+        [[MullionResidencySnapshot alloc] initWithHeaps:pending_heaps_ resources:pending_resources_];
+    old = committed_;
+    committed_ = fresh;
+    dirty_ = NO;
+  }
+  MullionResidencySnapshot *snap = [committed_ retain];
+  os_unfair_lock_unlock(&lock_);
+  [old release];
+  return snap;
+}
+
+- (void)dealloc {
+  [pending_heaps_ release];
+  [pending_resources_ release];
+  [committed_ release];
+  [super dealloc];
+}
+@end
+
+static char fallback_residency_sets_key;
+static os_unfair_lock fallback_queue_sets_lock = OS_UNFAIR_LOCK_INIT;
+
+static void
+attach_fallback_residency_set(id<MTLCommandQueue> queue, MullionFallbackResidencySet *set) {
+  if (!queue || !set)
+    return;
+  os_unfair_lock_lock(&fallback_queue_sets_lock);
+  NSArray<MullionFallbackResidencySet *> *existing = objc_getAssociatedObject(queue, &fallback_residency_sets_key);
+  BOOL found = NO;
+  for (MullionFallbackResidencySet *entry in existing) {
+    if (entry == set) {
+      found = YES;
+      break;
+    }
+  }
+  if (!found) {
+    NSArray<MullionFallbackResidencySet *> *updated =
+        existing ? [existing arrayByAddingObject:set] : [NSArray arrayWithObject:set];
+    objc_setAssociatedObject(queue, &fallback_residency_sets_key, updated, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  os_unfair_lock_unlock(&fallback_queue_sets_lock);
+}
+
+static void
+apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
+  if (!cmdbuf || !encoder)
+    return;
+  id<MTLCommandQueue> queue = [cmdbuf commandQueue];
+  if (!queue)
+    return;
+  os_unfair_lock_lock(&fallback_queue_sets_lock);
+  NSArray<MullionFallbackResidencySet *> *sets = [objc_getAssociatedObject(queue, &fallback_residency_sets_key) retain];
+  os_unfair_lock_unlock(&fallback_queue_sets_lock);
+  if (!sets)
+    return;
+  for (MullionFallbackResidencySet *set in sets) {
+    MullionResidencySnapshot *snap = [set copySnapshot];
+    if (!snap)
+      continue;
+    if (kind == 0) {
+      id<MTLRenderCommandEncoder> render = (id<MTLRenderCommandEncoder>)encoder;
+      MTLRenderStages stages =
+          MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
+      if (snap->heap_count)
+        [render useHeaps:snap->heaps count:snap->heap_count stages:stages];
+      if (snap->resource_count)
+        [render useResources:snap->resources
+                       count:snap->resource_count
+                       usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
+                      stages:stages];
+    } else if (kind == 1) {
+      id<MTLComputeCommandEncoder> compute = (id<MTLComputeCommandEncoder>)encoder;
+      if (snap->heap_count)
+        [compute useHeaps:snap->heaps count:snap->heap_count];
+      if (snap->resource_count)
+        [compute useResources:snap->resources
+                        count:snap->resource_count
+                        usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    } else {
+      id<MTLAccelerationStructureCommandEncoder> accel = (id<MTLAccelerationStructureCommandEncoder>)encoder;
+      if (snap->heap_count)
+        [accel useHeaps:snap->heaps count:snap->heap_count];
+      if (snap->resource_count)
+        [accel useResources:snap->resources
+                      count:snap->resource_count
+                      usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    }
+    [snap release];
+  }
+  [sets release];
+}
+
 static NTSTATUS
 _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
-      computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+  id<MTLComputeCommandEncoder> encoder =
+      [cmdbuf computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+  apply_fallback_residency(cmdbuf, encoder, 1);
+  params->ret = (obj_handle_t)encoder;
   return STATUS_SUCCESS;
 }
 
@@ -658,7 +912,10 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
                                                : sample->start_of_encoder_sample_index;
     samples.endOfFragmentSampleIndex = sample->end_of_encoder_sample_index;
   }
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+  id<MTLRenderCommandEncoder> encoder = [cmdbuf renderCommandEncoderWithDescriptor:descriptor];
+  apply_fallback_residency(cmdbuf, encoder, 0);
+  params->ret = (obj_handle_t)encoder;
 
   [descriptor release];
   return STATUS_SUCCESS;
@@ -1949,8 +2206,9 @@ _MTLDevice_supportsSamplerReduction(void *obj) {
   static unsigned count;
   id<MTLDevice> device = (id<MTLDevice>)params->handle;
   uint64_t registry = device.registryID;
-  // "Sampler minimum and maximum reduction", Apple10
-  if (!family_has(10) || ![device supportsFamily:MTLGPUFamilyApple10]) {
+  // "Sampler minimum and maximum reduction", Apple10 (and natively probed on Mac2 discrete GPUs)
+  if (!((family_has(10) && [device supportsFamily:MTLGPUFamilyApple10]) ||
+        (!emulated_family() && [device supportsFamily:MTLGPUFamilyMac2]))) {
     params->ret = false;
     return STATUS_SUCCESS;
   }
@@ -4344,13 +4602,34 @@ _MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static bool
+device_supports_placement_sparse(id<MTLDevice> device) {
+  if (![device supportsFamily:MTLGPUFamilyApple9])
+    return false;
+  if (@available(macOS 26.4, *))
+    return [device supportsPlacementSparse];
+  return false;
+}
+
 static NTSTATUS
 _MTLDevice_supportsPlacementSparse(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->handle;
-  params->ret = 0;
-  if (@available(macOS 26.4, *))
-    params->ret = [device supportsPlacementSparse];
+  params->ret = device_supports_placement_sparse(device);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_supportsRaytracing(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+  params->ret = [(id<MTLDevice>)params->handle supportsRaytracing];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_supportsRaytracingFromRender(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+  params->ret = [(id<MTLDevice>)params->handle supportsRaytracingFromRender];
   return STATUS_SUCCESS;
 }
 
@@ -4603,6 +4882,8 @@ _MTLDevice_gpuCoreCount(void *obj) {
     CFRelease(count);
   if (entry)
     IOObjectRelease(entry);
+  if (params->ret == 0)
+    params->ret = [(id<MTLDevice>)params->handle hasUnifiedMemory] ? 16 : 32;
   return STATUS_SUCCESS;
 }
 
@@ -4758,11 +5039,26 @@ static NTSTATUS
 CREATES(_MTLDevice_newResidencySet)(void *obj) {
   struct unixcall_mtldevice_newresidencyset *params = obj;
   NSError *err = NULL;
-  MTLResidencySetDescriptor *descriptor = [[MTLResidencySetDescriptor alloc] init];
-  descriptor.initialCapacity = params->init_capacity;
-  params->ret_set = (obj_handle_t)[(id<MTLDevice>)params->device newResidencySetWithDescriptor:descriptor error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  [descriptor release];
+  id<MTLDevice> device = (id<MTLDevice>)params->device;
+  id<MTLResidencySet> set = nil;
+  if ([device supportsFamily:MTLGPUFamilyApple7]) {
+    MTLResidencySetDescriptor *descriptor = [[MTLResidencySetDescriptor alloc] init];
+    descriptor.initialCapacity = params->init_capacity;
+    set = [device newResidencySetWithDescriptor:descriptor error:&err];
+    [descriptor release];
+  }
+  if (set) {
+    params->ret_set = (obj_handle_t)set;
+    params->ret_error = (obj_handle_t)[err retain];
+  } else {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      fprintf(stderr, "mullion: MTLResidencySet unsupported on %s, using batched encoder residency fallback\n",
+              device.name.UTF8String);
+    });
+    params->ret_set = (obj_handle_t)[[MullionFallbackResidencySet alloc] initWithCapacity:params->init_capacity];
+    params->ret_error = NULL_OBJECT_HANDLE;
+  }
   return STATUS_SUCCESS;
 }
 
@@ -4809,8 +5105,12 @@ static NTSTATUS
 _MTLCommandQueue_addResidencySet(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
   id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->handle;
-  id<MTLResidencySet> set = (id<MTLResidencySet>)params->arg;
-  [queue addResidencySet:set];
+  id set = (id)params->arg;
+  if ([set isKindOfClass:[MullionFallbackResidencySet class]]) {
+    attach_fallback_residency_set(queue, (MullionFallbackResidencySet *)set);
+    return STATUS_SUCCESS;
+  }
+  [queue addResidencySet:(id<MTLResidencySet>)set];
   return STATUS_SUCCESS;
 }
 
@@ -4824,8 +5124,10 @@ CREATES(_MTLDevice_newHeap)(void *obj) {
   desc.type = (MTLHeapType)info->type;
   if (desc.type == MTLHeapTypeSparse)
     desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
-  else if (@available(macOS 26.0, *))
-    desc.maxCompatiblePlacementSparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
+  else if (@available(macOS 26.0, *)) {
+    if (info->sparse_page_size)
+      desc.maxCompatiblePlacementSparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
+  }
   desc.size = info->size;
 
   params->ret = (obj_handle_t)[device newHeapWithDescriptor:desc];
@@ -4852,6 +5154,8 @@ _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
+  if (![device hasUnifiedMemory] && desc.storageMode != MTLStorageModePrivate)
+    desc.storageMode = MTLStorageModePrivate;
   MTLSizeAndAlign ret = [device heapTextureSizeAndAlignWithDescriptor:desc];
   params->ret_size = ret.size;
   params->ret_align = ret.align;
@@ -4964,18 +5268,51 @@ CREATES(_MTLDevice_newLibraryWithSource)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static char managed_sync_queue_key;
+static os_unfair_lock managed_sync_queue_lock = OS_UNFAIR_LOCK_INIT;
+
+static void
+sync_managed_texture_for_readback(id<MTLTexture> texture) {
+  if (!texture || texture.storageMode != MTLStorageModeManaged)
+    return;
+  id<MTLDevice> device = texture.device;
+  if (!device)
+    return;
+  os_unfair_lock_lock(&managed_sync_queue_lock);
+  id<MTLCommandQueue> queue = [objc_getAssociatedObject(device, &managed_sync_queue_key) retain];
+  if (!queue) {
+    queue = [device newCommandQueue];
+    if (queue)
+      objc_setAssociatedObject(device, &managed_sync_queue_key, queue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  os_unfair_lock_unlock(&managed_sync_queue_lock);
+  if (!queue)
+    return;
+  @autoreleasepool {
+    id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cmdbuf blitCommandEncoder];
+    [blit synchronizeResource:texture];
+    [blit endEncoding];
+    [cmdbuf commit];
+    [cmdbuf waitUntilCompleted];
+  }
+  [queue release];
+}
+
 static NTSTATUS
 _MTLTexture_getBytes(void *obj) {
   struct unixcall_mtltexture_replaceregion *params = obj;
-  [(id<MTLTexture>)params->texture getBytes:params->data.ptr
-                                bytesPerRow:params->bytes_per_row
-                              bytesPerImage:params->bytes_per_image
-                                 fromRegion:MTLRegionMake3D(
-                                                params->origin.x, params->origin.y, params->origin.z,
-                                                params->size.width, params->size.height, params->size.depth
-                                            )
-                                mipmapLevel:params->level
-                                      slice:params->slice];
+  id<MTLTexture> texture = (id<MTLTexture>)params->texture;
+  sync_managed_texture_for_readback(texture);
+  [texture getBytes:params->data.ptr
+        bytesPerRow:params->bytes_per_row
+      bytesPerImage:params->bytes_per_image
+         fromRegion:MTLRegionMake3D(
+                        params->origin.x, params->origin.y, params->origin.z,
+                        params->size.width, params->size.height, params->size.depth
+                    )
+        mipmapLevel:params->level
+              slice:params->slice];
   return STATUS_SUCCESS;
 }
 
@@ -5074,7 +5411,10 @@ CREATES(_MTLDevice_newAccelerationStructure)(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_accelerationStructureCommandEncoder(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle accelerationStructureCommandEncoder];
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+  id<MTLAccelerationStructureCommandEncoder> encoder = [cmdbuf accelerationStructureCommandEncoder];
+  apply_fallback_residency(cmdbuf, encoder, 2);
+  params->ret = (obj_handle_t)encoder;
   return STATUS_SUCCESS;
 }
 
@@ -5198,7 +5538,9 @@ _MTLCommandBuffer_sampledCommandEncoder(void *obj) {
     desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
     desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = samples->start_of_encoder_sample_index;
     desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = samples->end_of_encoder_sample_index;
-    params->ret = (obj_handle_t)[cmdbuf accelerationStructureCommandEncoderWithDescriptor:desc];
+    id<MTLAccelerationStructureCommandEncoder> encoder = [cmdbuf accelerationStructureCommandEncoderWithDescriptor:desc];
+    apply_fallback_residency(cmdbuf, encoder, 2);
+    params->ret = (obj_handle_t)encoder;
     [desc release];
   } else {
     MTLComputePassDescriptor *desc = [[MTLComputePassDescriptor alloc] init];
@@ -5206,7 +5548,9 @@ _MTLCommandBuffer_sampledCommandEncoder(void *obj) {
     desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
     desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = samples->start_of_encoder_sample_index;
     desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = samples->end_of_encoder_sample_index;
-    params->ret = (obj_handle_t)[cmdbuf computeCommandEncoderWithDescriptor:desc];
+    id<MTLComputeCommandEncoder> encoder = [cmdbuf computeCommandEncoderWithDescriptor:desc];
+    apply_fallback_residency(cmdbuf, encoder, 1);
+    params->ret = (obj_handle_t)encoder;
     [desc release];
   }
   return STATUS_SUCCESS;
@@ -5452,7 +5796,8 @@ _MTLDevice_sparseResidencyInTiles(void *obj) {
   if (@available(macOS 26.0, *)) {
     @autoreleasepool {
       const MTLSparsePageSize page_size = MTLSparsePageSize16;
-      NSUInteger page = [device supportsPlacementSparse] ? [device sparseTileSizeInBytesForSparsePageSize:page_size] : 0;
+      NSUInteger page =
+          device_supports_placement_sparse(device) ? [device sparseTileSizeInBytesForSparsePageSize:page_size] : 0;
       if (!page)
         return STATUS_SUCCESS;
       MTLSize tile = [device sparseTileSizeWithTextureType:MTLTextureType2D
@@ -7644,6 +7989,8 @@ const void *__wine_unix_call_funcs[] = {
     &_WMTRemoveOtherVersions,
     &_WMTGetMemoryState,
     &_MTLResidencySet_requestResidency,
+    &_MTLDevice_supportsRaytracing,
+    &_MTLDevice_supportsRaytracingFromRender,
 };
 
 #ifndef MULLION_NATIVE
@@ -7865,6 +8212,8 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_WMTRemoveOtherVersions,
     &_WMTGetMemoryState,
     &_MTLResidencySet_requestResidency,
+    &_MTLDevice_supportsRaytracing,
+    &_MTLDevice_supportsRaytracingFromRender,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
                "32-bit bridge call count");

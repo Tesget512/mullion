@@ -116,8 +116,19 @@ public:
     desc_.DedicatedSystemMemory = 0;
     // the memory is unified (D3D12_FEATURE_DATA_ARCHITECTURE1::UMA), and applications size an integrated GPU's by its
     // shared system memory, as Windows drivers of integrated GPUs report most of theirs: Unity's D3D12 device filter
-    // saw 0 MB and fell back to D3D11 (PEAK, 2026-10-24)
-    desc_.SharedSystemMemory = desc_.DedicatedVideoMemory;
+    // saw 0 MB and fell back to D3D11 (PEAK, 2026-10-24). Discrete GPUs expose system memory as shared system memory.
+    if (device_.hasUnifiedMemory()) {
+      shared_system_memory_ = desc_.DedicatedVideoMemory;
+    } else {
+#ifdef _WIN32
+      MEMORYSTATUSEX mem{sizeof(mem)};
+      uint64_t sys_half = GlobalMemoryStatusEx(&mem) ? (mem.ullTotalPhys / 2) : memory_;
+#else
+      uint64_t sys_half = memory_;
+#endif
+      shared_system_memory_ = std::min<uint64_t>(sys_half, std::numeric_limits<SIZE_T>::max());
+    }
+    desc_.SharedSystemMemory = shared_system_memory_;
     desc_.AdapterLuid = identity.luid;
     desc_.Flags = DXGI_ADAPTER_FLAG3_NONE;
     desc_.GraphicsPreemptionGranularity = DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -295,7 +306,9 @@ public:
     // fills it leaves macOS its share of unified memory (and macOS 26 its kernel: workaround memory_limit), and less
     // under memory pressure
     // and never more than dxgi.maxDeviceMemory, where it is set
-    pVideoMemoryInfo->Budget = local ? std::min(memory::Budget(device_), memory_) : 0;
+    pVideoMemoryInfo->Budget =
+        local ? std::min(memory::Budget(device_), memory_)
+              : (!device_.hasUnifiedMemory() ? shared_system_memory_ : 0);
     pVideoMemoryInfo->CurrentUsage = local ? device_.currentAllocatedSize() : 0;
     pVideoMemoryInfo->AvailableForReservation = pVideoMemoryInfo->Budget / 2;
     // MULLION_TRACE_MEMORY=heavy: every query; a game polls it each frame
@@ -345,6 +358,7 @@ private:
   // configuration, which is the process's
   DXGI_ADAPTER_DESC3 desc_ = {};
   uint64_t memory_ = 0;
+  uint64_t shared_system_memory_ = 0;
   uint64_t mem_reserved_[2] = {0, 0};
   std::atomic<DWORD> event_cookie_{0};
 };

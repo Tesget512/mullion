@@ -1825,6 +1825,10 @@ WINEMETAL_API bool MTLDevice_supports32BitMSAA(obj_handle_t device);
 
 WINEMETAL_API bool MTLDevice_supportsShaderBarycentricCoordinates(obj_handle_t device);
 
+WINEMETAL_API bool MTLDevice_supportsRaytracing(obj_handle_t device);
+
+WINEMETAL_API bool MTLDevice_supportsRaytracingFromRender(obj_handle_t device);
+
 WINEMETAL_API uint64_t MTLDevice_maxArgumentBufferSamplerCount(obj_handle_t device);
 // whether the GPU, on this system, takes the coordinates of a sparse read of a writable placement sparse texture as
 // a tile's where it answers for residency: it asks the GPU, with one tile of a small texture mapped
@@ -2668,7 +2672,8 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixComputeStaticThreadgroupMemory, WMTUnixDeviceMaxThreadgroupMemory,
        WMTUnixDeviceMaxThreadsPerThreadgroup, WMTUnixDeviceReport, WMTUnixTextureSparseTailHolds,
        WMTUnixDeviceSparseResidencyInTiles, WMTUnixDeviceNewSpecializedRenderPipeline, WMTUnixBinaryArchiveAdd,
-       WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency, WMTUnixCallCount };
+       WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
+       WMTUnixDeviceSupportsRaytracing, WMTUnixDeviceSupportsRaytracingFromRender, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);

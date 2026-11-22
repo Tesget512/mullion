@@ -201,6 +201,8 @@ PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3
 
   // TODO: decide storage mode
   InfoOut.options = WMTResourceHazardTrackingModeUntracked;
+  if (!Device->GetMTLDevice().hasUnifiedMemory())
+    InfoOut.options = WMTResourceOptions(InfoOut.options | WMTResourceStorageModePrivate);
 
   if (Desc.Alignment) {
     if (Desc.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT &&
@@ -351,6 +353,12 @@ public:
       // a shared texture is so only once the GPU writes it (a placed texture has its heap's storage mode)
       if ((!pHeap && !pTexture && !IsCpuVisibleHeap(pHeapProps)) || (pHeap && pHeap->private_storage))
         flags.set(TextureAllocationFlag::CpuInvisible);
+      else if (!pTexture && !device_->GetMTLDevice().hasUnifiedMemory() && IsCpuVisibleHeap(pHeapProps)) {
+        if (texture_info.sample_count > 1 || (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(texture_info.pixel_format))))
+          return FAIL(E_INVALIDARG);
+        flags.set(TextureAllocationFlag::GpuManaged);
+      }
       if (Reserved) {
         if (planes > 1)
           return FAIL(E_INVALIDARG);
@@ -363,8 +371,9 @@ public:
           dense_tiles = true;
         }
       }
+      bool placed_on_metal_heap = pHeap && pHeap->heap;
       WMTSizeAndAlign size_and_align{};
-      if (pHeap) {
+      if (placed_on_metal_heap) {
         size_and_align = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info);
         // Metal's alignment may be more than the one the texture was placed by (4KB): its allocation has the room
         // (GetResourceAllocationInfo)
@@ -386,10 +395,11 @@ public:
       WMT::Texture adopted;
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
       storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags)
-                      : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
+                      : placed_on_metal_heap ? storage->allocate(flags, pHeap->heap, offset)
+                                             : storage->allocate(flags));
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
-      if (!pHeap)
+      if (!placed_on_metal_heap)
         device_->RegisterResidency(storage->current()->texture());
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;

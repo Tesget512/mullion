@@ -245,7 +245,7 @@ FormatCapabilityInspector::Inspect(WMT::Device device) {
     APPEND_CAP(WMTPixelFormatRG8Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
 
     APPEND_CAP(WMTPixelFormatR32Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP | FormatCapability::Atomic)
-    APPEND_CAP(WMTPixelFormatR32Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP | FormatCapability::Atomic)
+    APPEND_CAP(WMTPixelFormatR32Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP | FormatCapability::Atomic)
     APPEND_CAP(WMTPixelFormatR32Float, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
 
     APPEND_CAP(WMTPixelFormatRG16Unorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
@@ -1048,11 +1048,15 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     break;
   }
   case DXGI_FORMAT_B5G6R5_UNORM: {
+    if (!device.supportsFamily(WMTGPUFamilyApple7))
+      return E_FAIL;
     description.PixelFormat = WMTPixelFormatB5G6R5Unorm;
     description.BytesPerTexel = 2;
     break;
   }
   case DXGI_FORMAT_B5G5R5A1_UNORM: {
+    if (!device.supportsFamily(WMTGPUFamilyApple7))
+      return E_FAIL;
     description.PixelFormat = WMTPixelFormatBGR5A1Unorm;
     description.BytesPerTexel = 2;
     break;
@@ -1137,12 +1141,16 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     break;
   }
   case DXGI_FORMAT_B4G4R4A4_UNORM:  {
+    if (!device.supportsFamily(WMTGPUFamilyApple7))
+      return E_FAIL;
     description.PixelFormat = WMTPixelFormatBGRA4Unorm;
     description.BytesPerTexel = 2;
     break;
   }
   // R in the high 4 bits, A in the low (vkd3d-proton's VK_FORMAT_R4G4B4A4_UNORM_PACK16)
   case DXGI_FORMAT_A4B4G4R4_UNORM: {
+    if (!device.supportsFamily(WMTGPUFamilyApple7))
+      return E_FAIL;
     description.PixelFormat = WMTPixelFormatABGR4Unorm;
     description.BytesPerTexel = 2;
     break;

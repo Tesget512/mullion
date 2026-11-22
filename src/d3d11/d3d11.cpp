@@ -34,7 +34,9 @@ Logger Logger::s_instance("d3d11.log");
 D3D_FEATURE_LEVEL
 GetMaxFeatureLevel(WMT::Device device) {
   D3D_FEATURE_LEVEL maxFeatureLevel =
-      device.supportsFamily(WMTGPUFamilyApple7) ? D3D_FEATURE_LEVEL_11_1 : D3D_FEATURE_LEVEL_11_0;
+      (device.supportsFamily(WMTGPUFamilyApple7) || device.supportsFamily(WMTGPUFamilyMac2))
+          ? D3D_FEATURE_LEVEL_11_1
+          : D3D_FEATURE_LEVEL_11_0;
 
   if (auto fl_override = Config::getInstance().getOption<std::string>("d3d11.maxFeatureLevel", "");
       fl_override != "") {

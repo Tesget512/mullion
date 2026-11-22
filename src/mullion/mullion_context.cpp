@@ -43,7 +43,9 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     tile_barrier_cmd(device, lib, *this),
     timestamp_state_(device) {
   // Metal feature set tables, "Maximum visibility query offset": 256 KB from Apple7, 65,528 B before it
-  visibility_result_size_ = device.supportsFamily(WMTGPUFamilyApple7) ? 256 * 1024 : 65528 + sizeof(uint64_t);
+  visibility_result_size_ = (device.supportsFamily(WMTGPUFamilyApple7) || device.supportsFamily(WMTGPUFamilyMac2))
+                                ? 256 * 1024
+                                : 65528 + sizeof(uint64_t);
   // the sampler of a slot that has none: "Any sampler may be set to NULL; this invokes the default state"
   // (ID3D11DeviceContext::PSSetSamplers): linear in all three, clamped, every mip, a white border
   dummy_sampler_info_.support_argument_buffers = true;

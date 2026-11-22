@@ -82,12 +82,13 @@ public:
     if (!size_aligned)
       return FAIL(E_INVALIDARG);
 
-    if (pDesc->Flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) {
+    bool write_watch = (pDesc->Flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) != 0;
+    if (write_watch || (!device_->GetMTLDevice().hasUnifiedMemory() && IsCpuVisibleHeap(&desc_.Properties))) {
       SYSTEM_INFO system;
       GetSystemInfo(&system);
       memory = std::shared_ptr<void>(
           VirtualAlloc(nullptr, align(size_aligned, system.dwAllocationGranularity),
-                       MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
+                       MEM_RESERVE | MEM_COMMIT | (write_watch ? MEM_WRITE_WATCH : 0), PAGE_READWRITE),
           [](void *address) { if (address) VirtualFree(address, 0, MEM_RELEASE); }
       );
       return memory ? S_OK : FAIL(E_OUTOFMEMORY);
@@ -97,10 +98,11 @@ public:
     info.options = {}; // FIXME: ensure this agrees with {Buffer|Texture}AllocationFlag?
     // render targets and depth buffers placed in a heap that holds no buffers and that the CPU never reaches are
     // private, as committed ones are: Metal keeps a private texture compressed from the start (MTLD3D12Texture)
-    private_storage = (pDesc->Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) && !(pDesc->Flags & D3D12_HEAP_FLAG_SHARED) &&
-                      !IsCpuVisibleHeap(&desc_.Properties);
+    private_storage = !device_->GetMTLDevice().hasUnifiedMemory() ||
+                      ((pDesc->Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) && !(pDesc->Flags & D3D12_HEAP_FLAG_SHARED) &&
+                       !IsCpuVisibleHeap(&desc_.Properties));
     if (private_storage)
-      info.options = WMTResourceStorageModePrivate;
+      info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
     info.size = size_aligned;
     // the tiles of reserved resources can live in any heap
     info.sparse_page_size = device_->GetSparsePageSize();

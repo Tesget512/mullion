@@ -3,6 +3,7 @@
 #include "mullion_command_queue.hpp"
 #include "Metal.hpp"
 #include "mullion_info.hpp"
+#include "util_env.hpp"
 #include <mutex>
 
 namespace mullion {
@@ -38,8 +39,9 @@ public:
     if (!device_.supportsFamily(WMTGPUFamilyApple7)) {
       WARN("Experimental non-Apple GPU support");
       max_object_threadgroups_ = 1024;
-      // macOS 26 bug: setShouldMaximizeConcurrentCompilation crashes on AMDGPU
-      if (!(macos_major_version >= 16 && macos_major_version <= 26 && macos_minor_version < 2))
+      // macOS 26 bug: setShouldMaximizeConcurrentCompilation can crash on AMDGPU
+      if (!(macos_major_version >= 16 && macos_major_version <= 26) ||
+          env::getEnvVar("MULLION_MAXIMIZE_CONCURRENT_COMPILATION") == "1")
         device_.setShouldMaximizeConcurrentCompilation(true);
     } else {
       max_object_threadgroups_ = -1ull;

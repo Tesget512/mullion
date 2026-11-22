@@ -1464,6 +1464,16 @@ public:
   }
 
   bool
+  supportsRaytracing() {
+    return MTLDevice_supportsRaytracing(handle);
+  }
+
+  bool
+  supportsRaytracingFromRender() {
+    return MTLDevice_supportsRaytracingFromRender(handle);
+  }
+
+  bool
   supportsSamplerReduction() {
     return MTLDevice_supportsSamplerReduction(handle);
   }

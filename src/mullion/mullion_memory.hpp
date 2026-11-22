@@ -34,7 +34,8 @@ Admit(WMT::Device device, Size &&size) {
   if (!OverLimitPanics() || !workaround::Enabled(workaround::Id::MemoryLimit))
     return true;
   uint64_t bytes = size();
-  if (device.currentAllocatedSize() + bytes <= Limit(device))
+  uint64_t limit = Limit(device);
+  if (bytes <= limit && device.currentAllocatedSize() <= limit - bytes)
     return true;
   workaround::Acted(workaround::Id::MemoryLimit, "an allocation past 95% of the GPU's working set was refused");
   return false;

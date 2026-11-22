@@ -66,7 +66,11 @@ public:
     }
 
     if (pHeap && !pHeap->memory) {
-      auto size_and_align = device_->GetMTLDevice().heapBufferSizeAndAlign(desc_.Width, {});
+      WMTResourceOptions heap_opts =
+          pHeap->private_storage
+              ? WMTResourceOptions(WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked)
+              : WMTResourceOptions{};
+      auto size_and_align = device_->GetMTLDevice().heapBufferSizeAndAlign(desc_.Width, heap_opts);
       // the Metal heap is the description's size rounded up to its alignment (MTLD3D12Heap)
       auto heap_desc = pHeap->GetDesc();
       if (size_and_align.size + Offset > align(heap_desc.SizeInBytes, heap_desc.Alignment))
@@ -97,6 +101,14 @@ public:
     buffer = new Buffer(length, device_->GetMTLDevice());
 
     Flags<BufferAllocationFlag> flags;
+    if ((pHeap && pHeap->private_storage) ||
+        (!pHeap && !memory && !IsCpuVisibleHeap(pHeapProps) && !device_->GetMTLDevice().hasUnifiedMemory())) {
+      flags.set(BufferAllocationFlag::CpuInvisible);
+    } else if (pHeapProps->Type == D3D12_HEAP_TYPE_UPLOAD ||
+               (pHeapProps->Type == D3D12_HEAP_TYPE_CUSTOM &&
+                pHeapProps->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)) {
+      flags.set(BufferAllocationFlag::CpuWriteCombined);
+    }
     if (Reserved)
       buffer->rename(buffer->allocate(flags, device_->GetSparsePageSize()));
     else if (memory)

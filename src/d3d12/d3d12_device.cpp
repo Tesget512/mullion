@@ -334,7 +334,8 @@ public:
   // the device as it answers what feature levels it reaches (CheckFeatureSupport of D3D12_FEATURE_FEATURE_LEVELS and
   // the options they are made of), which D3D12CreateDevice asks before anything is built; Initialize makes the rest
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter)
-      : adapter_(adapter), command_library(adapter_->GetMTLDevice()),
+      : adapter_(adapter), advertise_numa_(!adapter->GetMTLDevice().hasUnifiedMemory()),
+        command_library(adapter_->GetMTLDevice()),
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
         shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())) {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
@@ -470,27 +471,29 @@ public:
 
     // the structure of nothing has no instances: their count is the zero its header has for their address, and the
     // buffer Metal wants them in is one it then reads nothing of. it is built here, on a queue of its own
-    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS no_instances{D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL};
-    auto none = AccelerationStructureInfo(
-        this, no_instances, nullptr, false, atomic_locks_, atomic_locks_, offsetof(AccelerationStructureHeader, instances)
-    );
-    GetMTLDevice().accelerationStructureSizes(none);
-    null_scene_ = std::make_unique<AccelerationStructure>(this, none.size, 0);
-    WMTBufferInfo scratch_info{none.build_scratch_size, WMTResourceStorageModePrivate};
-    auto scratch = GetMTLDevice().newBuffer(scratch_info);
-    wmtcmd_accelerationstructure_build build{};
-    build.type = WMTAccelerationStructureCommandBuild;
-    build.dst = null_scene_->structure;
-    build.scratch = scratch;
-    build.info = none;
-    auto queue = GetMTLDevice().newCommandQueue(1);
-    auto cmdbuf = queue.commandBuffer();
-    auto encoder = cmdbuf.accelerationStructureCommandEncoder();
-    encoder.encodeCommands((const wmtcmd_accelerationstructure_nop *)&build);
-    encoder.endEncoding();
-    cmdbuf.commit();
-    cmdbuf.waitUntilCompleted();
-    nothing->structure = null_scene_->header.structure;
+    if (GetMTLDevice().supportsRaytracing()) {
+      D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS no_instances{D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL};
+      auto none = AccelerationStructureInfo(
+          this, no_instances, nullptr, false, atomic_locks_, atomic_locks_, offsetof(AccelerationStructureHeader, instances)
+      );
+      GetMTLDevice().accelerationStructureSizes(none);
+      null_scene_ = std::make_unique<AccelerationStructure>(this, none.size, 0);
+      WMTBufferInfo scratch_info{none.build_scratch_size, WMTResourceStorageModePrivate};
+      auto scratch = GetMTLDevice().newBuffer(scratch_info);
+      wmtcmd_accelerationstructure_build build{};
+      build.type = WMTAccelerationStructureCommandBuild;
+      build.dst = null_scene_->structure;
+      build.scratch = scratch;
+      build.info = none;
+      auto queue = GetMTLDevice().newCommandQueue(1);
+      auto cmdbuf = queue.commandBuffer();
+      auto encoder = cmdbuf.accelerationStructureCommandEncoder();
+      encoder.encodeCommands((const wmtcmd_accelerationstructure_nop *)&build);
+      encoder.endEncoding();
+      cmdbuf.commit();
+      cmdbuf.waitUntilCompleted();
+      nothing->structure = null_scene_->header.structure;
+    }
 
     return S_OK;
   };
@@ -871,7 +874,7 @@ public:
       if (out->NodeIndex > 0)
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
-      out->TileBasedRenderer = TRUE;
+      out->TileBasedRenderer = metal.hasUnifiedMemory() ? TRUE : FALSE;
       out->UMA = !advertise_numa_;
       return S_OK;
     }
@@ -882,7 +885,7 @@ public:
       if (out->NodeIndex > 0)
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
-      out->TileBasedRenderer = TRUE;
+      out->TileBasedRenderer = metal.hasUnifiedMemory() ? TRUE : FALSE;
       out->UMA = !advertise_numa_;
       out->IsolatedMMU = FALSE;
       return S_OK;
@@ -962,8 +965,12 @@ public:
           o.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_3 &&
           o.ConservativeRasterizationTier >= D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 &&
           root.HighestVersion >= D3D_ROOT_SIGNATURE_VERSION_1_1 && o2.DepthBoundsTestSupported;
+      bool allow_fl12_without_sparse = Config::getInstance().getOption<bool>(
+          "d3d12.allowFeatureLevel12WithoutSparse",
+          !metal.supportsFamily(WMTGPUFamilyApple7) && metal.supportsFamily(WMTGPUFamilyMetal3)
+      );
       auto max_level = !o.OutputMergerLogicOp ? D3D_FEATURE_LEVEL_11_0
-                       : o.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2 ||
+                       : (!allow_fl12_without_sparse && o.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2) ||
                                o.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2 || !o.TypedUAVLoadAdditionalFormats
                            ? D3D_FEATURE_LEVEL_11_1
                        : !o.ROVsSupported || !o.ConservativeRasterizationTier ? D3D_FEATURE_LEVEL_12_0
@@ -1038,7 +1045,7 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS16))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS16 *>(pFeatureData);
-      out->GPUUploadHeapSupported = TRUE;
+      out->GPUUploadHeapSupported = !advertise_numa_;
       out->DynamicDepthBiasSupported = TRUE;
       return S_OK;
     }
@@ -1116,8 +1123,14 @@ public:
       // MULLION_D3D12_RAYTRACING=0: none, for an application whose ray tracing is its own choice (DXR spec,
       // "Ray tracing is a feature an application checks for"); its pipelines link every shader and compile longest.
       // the device then reaches 12_1: 12_2 has ray tracing tier 1.1, so an application that asks for 12_2 is refused
-      static const bool rays = env::getEnvVar("MULLION_D3D12_RAYTRACING") != "0";
-      out->RaytracingTier = rays ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+      static const std::string rays_env = env::getEnvVar("MULLION_D3D12_RAYTRACING");
+      if (rays_env == "0" || !metal.supportsRaytracing()) {
+        out->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+      } else if (rays_env == "1" || metal.supportsRaytracingFromRender()) {
+        out->RaytracingTier = D3D12_RAYTRACING_TIER_1_1;
+      } else {
+        out->RaytracingTier = D3D12_RAYTRACING_TIER_1_0;
+      }
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS7: {
@@ -1232,8 +1245,13 @@ public:
         return S_OK;
       }
       if (IsSamplerFeedback(out->Format)) {
-        out->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_MIP;
-        out->Support2 = D3D12_FORMAT_SUPPORT2_SAMPLER_FEEDBACK;
+        if (report_emulated_features) {
+          out->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_MIP;
+          out->Support2 = D3D12_FORMAT_SUPPORT2_SAMPLER_FEEDBACK;
+        } else {
+          out->Support1 = D3D12_FORMAT_SUPPORT1_NONE;
+          out->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
+        }
         return S_OK;
       }
       // D3D12_FORMAT_SUPPORT1 and 2 share D3D11's bit values, but for D3D11's mip generation, CPU access and sharing
@@ -1683,7 +1701,8 @@ public:
     // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
     if (!memory::Admit(GetMTLDevice(), [&] {
           D3D12_RESOURCE_ALLOCATION_INFO info;
-          return GetResourceAllocationInfo(&info, 0, 1, pDesc)->SizeInBytes;
+          uint64_t bytes = GetResourceAllocationInfo(&info, 0, 1, pDesc)->SizeInBytes;
+          return bytes == ~(uint64_t)0 ? 0 : bytes;
         }))
       return FAIL(E_OUTOFMEMORY);
     switch (pDesc->Dimension) {
