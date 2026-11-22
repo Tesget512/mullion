@@ -1003,6 +1003,8 @@ DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   if (reason != DLL_PROCESS_ATTACH)
     return TRUE;
   auto env = mullion::env::getEnvVar("MULLION_ENABLE_NVEXT");
+  if (env.empty())
+    env = mullion::env::getEnvVar("D3DM_ENABLE_METALFX");
   auto vendor = mullion::Config::getInstance().getOption<std::string>("dxgi.customVendorId");
   std::transform(vendor.begin(), vendor.end(), vendor.begin(), [](unsigned char c) { return std::tolower(c); });
   bool requested = env == "1" || env == "0" ? env == "1" : vendor == "10de" || vendor == "0x10de";

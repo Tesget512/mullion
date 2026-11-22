@@ -43,6 +43,8 @@ static void TrustNGXCertificate() {
 // game with leaves the configuration's per-program section alone
 static bool NvidiaExtensionRequested() {
   auto env = env::getEnvVar("MULLION_ENABLE_NVEXT");
+  if (env.empty())
+    env = env::getEnvVar("D3DM_ENABLE_METALFX");
   if (env == "1" || env == "0")
     return env == "1";
   auto vendor = Config::getInstance().getOption<std::string>("dxgi.customVendorId");

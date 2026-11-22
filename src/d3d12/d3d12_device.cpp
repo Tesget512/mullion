@@ -1125,7 +1125,8 @@ public:
       // "Ray tracing is a feature an application checks for"); its pipelines link every shader and compile longest.
       // the device then reaches 12_1: 12_2 has ray tracing tier 1.1, so an application that asks for 12_2 is refused
       static const std::string rays_env = env::getEnvVar("MULLION_D3D12_RAYTRACING");
-      if (rays_env == "0" || !metal.supportsRaytracing()) {
+      static const std::string d3dm_dxr = env::getEnvVar("D3DM_SUPPORT_DXR");
+      if (rays_env == "0" || (rays_env.empty() && d3dm_dxr == "0") || !metal.supportsRaytracing()) {
         out->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
       } else if (rays_env == "1" || metal.supportsRaytracingFromRender()) {
         out->RaytracingTier = D3D12_RAYTRACING_TIER_1_1;
