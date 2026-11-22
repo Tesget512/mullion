@@ -566,7 +566,10 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uin
 }
 
 IndirectComputeCommandData *
-MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
+MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(
+    MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount,
+    const std::function<void()> &split_pass
+) {
   WMTIndirectCommandBufferInfo info;
   info.inherit_buffers = !pCmdSig->UpdateRootArguments;
   info.inherit_pso = 1;
@@ -602,6 +605,17 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   data->tgsize_y = pPSO->threadgroup_size.height;
   data->tgsize_z = pPSO->threadgroup_size.depth;
 
+  auto indirect_buffer = gpu_heap_buffer_;
+  uint64_t indirect_offset = reinterpret_cast<char *>(data) - static_cast<char *>(gpu_heap_) +
+                             offsetof(IndirectComputeCommandData, execution_range);
+  if (split_pass) {
+    split_pass();
+    auto &cmd_use_icb_exec = EncodeComputeCommand<wmtcmd_compute_useresource>();
+    cmd_use_icb_exec.type = WMTComputeCommandUseResource;
+    cmd_use_icb_exec.usage = WMTResourceUsageRead;
+    cmd_use_icb_exec.resource = icb;
+  }
+
   auto &cmd_setpso = EncodeComputeCommand<wmtcmd_compute_setpso>();
   cmd_setpso.type = WMTComputeCommandSetPSO;
   cmd_setpso.pso = pPSO->pso;
@@ -612,9 +626,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   auto &cmd = EncodeComputeCommand<wmtcmd_compute_executecommands_indirect>();
   cmd.type = WMTComputeCommandExecuteCommandsInBufferIndirect;
   cmd.indirect_command_buffer = icb;
-  cmd.indirect_buffer = gpu_heap_buffer_;
-  cmd.indirect_buffer_offset = reinterpret_cast<char *>(data) - static_cast<char *>(gpu_heap_) +
-                               offsetof(IndirectComputeCommandData, execution_range);
+  cmd.indirect_buffer = indirect_buffer;
+  cmd.indirect_buffer_offset = indirect_offset;
 
   return data;
 }

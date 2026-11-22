@@ -1227,7 +1227,10 @@ public:
         rt.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
       }
       if (ref_ps.PixelShader.ValidRenderTargets & (1u << i))
-        blend[i] = ShaderBlend(rt, renderTarget, renderTarget.LogicOpEnable);
+        blend[i] = ShaderBlend(
+            rt, renderTarget, renderTarget.LogicOpEnable,
+            device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7)
+        );
       if (i < 2)
         effective_dual_source_rtvs++;
     }
@@ -1298,7 +1301,7 @@ public:
     // coverage then
     info.alpha_to_coverage_enabled = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput &&
                                      !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(info.colors[0].pixel_format))) &&
-                                     !blend[0].blend;
+                                     !blend[0].blend && device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7);
     for (unsigned i = 0; i < std::size(blend); i++)
       blend_mask_ |= uint32_t(blend[i].blend) << i;
     shader_blend = blend_mask_;

@@ -975,7 +975,7 @@ public:
       uint32_t stride;
       uint32_t length;
     };
-    auto stride = align(sizeof(VERTEX_BUFFER_ENTRY) * max_slot, 16);
+    auto stride = align(sizeof(VERTEX_BUFFER_ENTRY) * max_slot, std::max<size_t>(16, device_->min_gpu_buffer_alignment));
 
     auto [mapped, offset] = allocator_->AllocateGPUHeap(stride, 16);
     if (allocator_->records_)
@@ -1199,10 +1199,14 @@ public:
     }
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT count = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    const UINT vp_count =
+        (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) && num_viewports <= 1 && num_scissors <= 1)
+            ? 1u
+            : count;
     if (auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
         allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render &&
-        ((dirty_state_.test(DirtyState::ScissorRect) && pass->scissors + count > WMT::kPassRectangles) ||
-         (dirty_state_.test(DirtyState::Viewport) && pass->viewports + count > WMT::kPassRectangles) ||
+        ((dirty_state_.test(DirtyState::ScissorRect) && pass->scissors + vp_count > WMT::kPassRectangles) ||
+         (dirty_state_.test(DirtyState::Viewport) && pass->viewports + vp_count > WMT::kPassRectangles) ||
          (pass->rasterless && !pso_graphics_->rasterless)))
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
@@ -1449,19 +1453,19 @@ public:
         ((float *)scale)[2 + 2 * i] = num_viewports ? viewport.Height : pass->render_target_height;
       }
       if (num_viewports) {
-        auto metal_viewport = allocator_->AllocateCommandData<WMTViewport>(count);
-        for (auto i = 0u; i < count; i++) {
+        auto metal_viewport = allocator_->AllocateCommandData<WMTViewport>(vp_count);
+        for (auto i = 0u; i < vp_count; i++) {
           auto &viewport = viewports[i < num_viewports ? i : 0];
           metal_viewport[i] = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
                                viewport.Height,   viewport.MinDepth, viewport.MaxDepth};
         }
         *(float *)scale =
-            EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+            EnlargeViewports({metal_viewport, vp_count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
         auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setviewports>();
         cmd.type = WMTRenderCommandSetViewports;
         cmd.viewports.set(metal_viewport);
-        cmd.viewport_count = count;
-        static_cast<RenderEncoderData *>(allocator_->encoder_current)->viewports += count;
+        cmd.viewport_count = vp_count;
+        static_cast<RenderEncoderData *>(allocator_->encoder_current)->viewports += vp_count;
       }
       EncodeBuffer(WMTRenderCommandSetVertexBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
       EncodeBuffer(WMTRenderCommandSetMeshBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
@@ -1474,8 +1478,9 @@ public:
       // Metal wants scissors within the pass
       auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
       LONG width = pass->render_target_width, height = pass->render_target_height;
-      auto metal_scissors = allocator_->AllocateCommandData<WMTScissorRect>(count);
-      for (auto i = 0u; i < count; i++) {
+      const UINT scissor_count = num_viewports ? vp_count : 1;
+      auto metal_scissors = allocator_->AllocateCommandData<WMTScissorRect>(scissor_count);
+      for (auto i = 0u; i < scissor_count; i++) {
         if (i < num_scissors && i < num_viewports) {
           // a viewport scissors to the pixels its floored extents hold (D3D11.3 15.6.1)
           auto &d3d_rect = scissors[i];
@@ -1495,7 +1500,7 @@ public:
       cmd.type = WMTRenderCommandSetScissorRects;
       cmd.scissor_rects.set(metal_scissors);
       // Metal takes as many scissors as it has viewports, or one, and it has one viewport until some are set
-      cmd.rect_count = num_viewports ? count : 1;
+      cmd.rect_count = scissor_count;
       pass->scissors += cmd.rect_count;
       dirty_state_.clr(DirtyState::ScissorRect);
     }
@@ -2235,7 +2240,7 @@ public:
   };
 
   uint64_t
-  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64]) {
+  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[MTLD3D12RootSignature::kMaxUploadQwords]) {
     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords, 64);
     if (allocator_->records_)
       allocator_->RecordGPUHeap(Ptr, sizeof(uint64_t) * pRootSig->UploadQwords, "root argument table");
@@ -3005,6 +3010,8 @@ public:
   RSSetScissorRects(UINT NumRects, const D3D12_RECT *rects) {
     if (NumRects > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
       return;
+    if ((NumRects > 1) != (num_scissors > 1))
+      dirty_state_.set(DirtyState::Viewport);
     num_scissors = NumRects;
     for (auto i = 0u; i < NumRects; i++) {
       scissors[i] = rects[i];
@@ -4191,8 +4198,14 @@ public:
           Isolate(0, 0, 0);
           return;
         }
+        auto split_pass = !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7)
+                              ? std::function<void()>([&] {
+                                  StartComputePass();
+                                  PreDispatch(sig->UpdateRootArguments);
+                                })
+                              : std::function<void()>{};
         cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)
-                    : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
+                    : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount, split_pass);
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
           size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);

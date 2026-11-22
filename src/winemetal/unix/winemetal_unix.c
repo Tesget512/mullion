@@ -847,6 +847,71 @@ SamplesVertexStage(const struct WMTSampleBufferAttachmentInfo *sample) {
          sample->end_of_encoder_sample_index - sample->start_of_encoder_sample_index + 1 == WMTRenderTimestampSamples;
 }
 
+@interface MullionPendingCounterSamples : NSObject {
+  NSMutableArray<id<MTLCounterSampleBuffer>> *_buffers;
+  NSUInteger *_indices;
+  NSUInteger _count;
+  NSUInteger _capacity;
+}
+- (void)addSampleBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atIndex:(NSUInteger)index;
+- (void)emitOnEncoder:(id<MTLCommandEncoder>)encoder;
+@end
+
+@implementation MullionPendingCounterSamples
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _buffers = [[NSMutableArray alloc] init];
+    _indices = NULL;
+    _count = 0;
+    _capacity = 0;
+  }
+  return self;
+}
+- (void)dealloc {
+  [_buffers release];
+  free(_indices);
+  [super dealloc];
+}
+- (void)addSampleBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atIndex:(NSUInteger)index {
+  if (!sampleBuffer || index == MTLCounterDontSample)
+    return;
+  if (_count == _capacity) {
+    NSUInteger next_cap = _capacity ? _capacity * 2 : 4;
+    NSUInteger *next = realloc(_indices, next_cap * sizeof(NSUInteger));
+    if (!next)
+      return;
+    _indices = next;
+    _capacity = next_cap;
+  }
+  [_buffers addObject:sampleBuffer];
+  _indices[_count++] = index;
+}
+- (void)emitOnEncoder:(id<MTLCommandEncoder>)encoder {
+  if (![encoder respondsToSelector:@selector(sampleCountersInBuffer:atSampleIndex:withBarrier:)])
+    return;
+  for (NSUInteger i = 0; i < _count; i++) {
+    id<MTLCounterSampleBuffer> sb = [_buffers objectAtIndex:i];
+    [(id)encoder sampleCountersInBuffer:sb atSampleIndex:_indices[i] withBarrier:YES];
+  }
+}
+@end
+
+static const char pending_counter_samples_key;
+
+static void
+attach_end_sample(id<MTLCommandEncoder> encoder, id<MTLCounterSampleBuffer> sb, NSUInteger index) {
+  if (!encoder || !sb || index == MTLCounterDontSample)
+    return;
+  MullionPendingCounterSamples *pending = objc_getAssociatedObject(encoder, &pending_counter_samples_key);
+  if (!pending) {
+    pending = [[MullionPendingCounterSamples alloc] init];
+    objc_setAssociatedObject(encoder, &pending_counter_samples_key, pending, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [pending release];
+  }
+  [pending addSampleBuffer:sb atIndex:index];
+}
+
 static NTSTATUS
 renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *sample) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
@@ -902,7 +967,10 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
     descriptor.tileHeight = info->tile_height;
   }
 
-  if (sample) {
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+  bool stage_sampling =
+      sample && sample->sample_buffer && [cmdbuf.device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary];
+  if (sample && stage_sampling) {
     MTLRenderPassSampleBufferAttachmentDescriptor *samples = descriptor.sampleBufferAttachments[0];
     bool vertex = SamplesVertexStage(sample);
     samples.sampleBuffer = (id<MTLCounterSampleBuffer>)sample->sample_buffer;
@@ -912,9 +980,16 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
                                                : sample->start_of_encoder_sample_index;
     samples.endOfFragmentSampleIndex = sample->end_of_encoder_sample_index;
   }
-  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
   id<MTLRenderCommandEncoder> encoder = [cmdbuf renderCommandEncoderWithDescriptor:descriptor];
   apply_fallback_residency(cmdbuf, encoder, 0);
+  if (sample && sample->sample_buffer && !stage_sampling &&
+      [cmdbuf.device supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary]) {
+    id<MTLCounterSampleBuffer> sb = (id<MTLCounterSampleBuffer>)sample->sample_buffer;
+    if (sample->start_of_encoder_sample_index != MTLCounterDontSample)
+      [encoder sampleCountersInBuffer:sb atSampleIndex:sample->start_of_encoder_sample_index withBarrier:YES];
+    if (sample->end_of_encoder_sample_index != MTLCounterDontSample)
+      attach_end_sample(encoder, sb, sample->end_of_encoder_sample_index);
+  }
   params->ret = (obj_handle_t)encoder;
 
   [descriptor release];
@@ -929,7 +1004,13 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
 static NTSTATUS
 _MTLCommandEncoder_endEncoding(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  [(id<MTLCommandEncoder>)params->handle endEncoding];
+  id<MTLCommandEncoder> encoder = (id<MTLCommandEncoder>)params->handle;
+  MullionPendingCounterSamples *pending = objc_getAssociatedObject(encoder, &pending_counter_samples_key);
+  if (pending) {
+    [pending emitOnEncoder:encoder];
+    objc_setAssociatedObject(encoder, &pending_counter_samples_key, nil, OBJC_ASSOCIATION_ASSIGN);
+  }
+  [encoder endEncoding];
   return STATUS_SUCCESS;
 }
 
@@ -1613,12 +1694,18 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetViewports: {
       struct wmtcmd_render_setviewports *body = (struct wmtcmd_render_setviewports *)next;
-      [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
+      if (body->viewport_count == 1)
+        [encoder setViewport:((const MTLViewport *)body->viewports.ptr)[0]];
+      else
+        [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
       break;
     }
     case WMTRenderCommandSetScissorRects: {
       struct wmtcmd_render_setscissorrects *body = (struct wmtcmd_render_setscissorrects *)next;
-      [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
+      if (body->rect_count == 1)
+        [encoder setScissorRect:((const MTLScissorRect *)body->scissor_rects.ptr)[0]];
+      else
+        [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
       break;
     }
     case WMTRenderCommandSetPSO: {
@@ -2353,11 +2440,35 @@ temporal_scaler_motion(MTLFXTemporalScalerDescriptor *desc, const struct WMTFXTe
   return !info->jittered_motion_vectors;
 }
 
+static void
+clamp_temporal_scaler_scales(
+    id<MTLDevice> device, MTLFXTemporalScalerDescriptor *desc, const struct WMTFXTemporalScalerInfo *info
+) {
+  float min_scale = info->input_content_min_scale;
+  float max_scale = info->input_content_max_scale;
+  if (@available(macOS 14.0, *)) {
+    if ([MTLFXTemporalScalerDescriptor respondsToSelector:@selector(supportedInputContentMinScaleForDevice:)] &&
+        [MTLFXTemporalScalerDescriptor respondsToSelector:@selector(supportedInputContentMaxScaleForDevice:)]) {
+      float dev_min = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+      float dev_max = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+      if (dev_min > 0.0f && min_scale < dev_min)
+        min_scale = dev_min;
+      if (dev_max > 0.0f && max_scale > dev_max)
+        max_scale = dev_max;
+      if (min_scale > max_scale)
+        min_scale = max_scale;
+    }
+  }
+  desc.inputContentMinScale = min_scale;
+  desc.inputContentMaxScale = max_scale;
+}
+
 static NTSTATUS
 CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
   MTLFXTemporalScalerDescriptor *desc = [[MTLFXTemporalScalerDescriptor alloc] init];
   const struct WMTFXTemporalScalerInfo *info = params->info.ptr;
+  id<MTLDevice> device = (id<MTLDevice>)params->device;
   params->ret = NULL_OBJECT_HANDLE;
   if (!temporal_scaler_motion(desc, info)) {
     [desc release];
@@ -2371,8 +2482,7 @@ CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   desc.inputHeight = info->input_height;
   desc.outputWidth = info->output_width;
   desc.outputHeight = info->output_height;
-  desc.inputContentMaxScale = info->input_content_max_scale;
-  desc.inputContentMinScale = info->input_content_min_scale;
+  clamp_temporal_scaler_scales(device, desc, info);
   desc.inputContentPropertiesEnabled = info->input_content_properties_enabled;
   #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
@@ -2390,7 +2500,7 @@ CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
       sigaction(SIGNALS[i], &new_action, &old_action[i]);
   }
 
-  params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
+  params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:device];
 
   if (@available(macOS 16, *)) {} else {
     for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
@@ -2519,8 +2629,7 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     desc.inputHeight = info->input_height;
     desc.outputWidth = info->output_width;
     desc.outputHeight = info->output_height;
-    desc.inputContentMaxScale = info->input_content_max_scale;
-    desc.inputContentMinScale = info->input_content_min_scale;
+    clamp_temporal_scaler_scales(device, desc, info);
     desc.inputContentPropertiesEnabled = info->input_content_properties_enabled;
     desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
     desc.autoExposureEnabled = info->auto_exposure;
@@ -4950,6 +5059,23 @@ _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(void *obj) {
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
   struct WMTSampleBufferAttachmentInfo *attachments = params->attachments.ptr;
 
+  if (![cmdbuf.device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+    id<MTLBlitCommandEncoder> encoder = [cmdbuf blitCommandEncoder];
+    if ([cmdbuf.device supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary]) {
+      for (uint64_t i = 0; i < params->num_attachments; i++) {
+        id<MTLCounterSampleBuffer> sb = (id<MTLCounterSampleBuffer>)attachments[i].sample_buffer;
+        if (!sb)
+          continue;
+        if (attachments[i].start_of_encoder_sample_index != MTLCounterDontSample)
+          [encoder sampleCountersInBuffer:sb atSampleIndex:attachments[i].start_of_encoder_sample_index withBarrier:YES];
+        if (attachments[i].end_of_encoder_sample_index != MTLCounterDontSample)
+          attach_end_sample(encoder, sb, attachments[i].end_of_encoder_sample_index);
+      }
+    }
+    params->ret = (obj_handle_t)encoder;
+    return STATUS_SUCCESS;
+  }
+
   MTLBlitPassDescriptor *blit_desc = [[MTLBlitPassDescriptor alloc] init];
   for (uint64_t i = 0; i < params->num_attachments; i++) {
     MTLBlitPassSampleBufferAttachmentDescriptor *desc = blit_desc.sampleBufferAttachments[i];
@@ -5371,7 +5497,8 @@ acceleration_structure_descriptor(const struct WMTAccelerationStructureInfo *inf
       triangles.transformationMatrixBufferOffset = g->transform_offset;
       if (g->transform_buffer && !g->transform_column_major)
         family_needs(9, "acceleration structures containing row-major matrices");
-      triangles.transformationMatrixLayout = g->transform_column_major ? MTLMatrixLayoutColumnMajor : MTLMatrixLayoutRowMajor;
+      triangles.transformationMatrixLayout =
+          (!g->transform_buffer || g->transform_column_major) ? MTLMatrixLayoutColumnMajor : MTLMatrixLayoutRowMajor;
       geometry = triangles;
     }
     geometry.opaque = g->opaque;
@@ -5533,25 +5660,41 @@ _MTLCommandBuffer_sampledCommandEncoder(void *obj) {
     params->ret = render.ret;
     return status;
   }
+  bool stage_sampling = samples && samples->sample_buffer &&
+                        [cmdbuf.device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary];
+  id<MTLCommandEncoder> encoder = nil;
   if (params->type == WMTSampledAccelerationStructure) {
     MTLAccelerationStructurePassDescriptor *desc = [[MTLAccelerationStructurePassDescriptor alloc] init];
-    desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
-    desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = samples->start_of_encoder_sample_index;
-    desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = samples->end_of_encoder_sample_index;
-    id<MTLAccelerationStructureCommandEncoder> encoder = [cmdbuf accelerationStructureCommandEncoderWithDescriptor:desc];
+    if (stage_sampling) {
+      desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
+      desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = samples->start_of_encoder_sample_index;
+      desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = samples->end_of_encoder_sample_index;
+    }
+    encoder = [cmdbuf accelerationStructureCommandEncoderWithDescriptor:desc];
     apply_fallback_residency(cmdbuf, encoder, 2);
     params->ret = (obj_handle_t)encoder;
     [desc release];
   } else {
     MTLComputePassDescriptor *desc = [[MTLComputePassDescriptor alloc] init];
     desc.dispatchType = params->type == WMTSampledConcurrentCompute ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
-    desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
-    desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = samples->start_of_encoder_sample_index;
-    desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = samples->end_of_encoder_sample_index;
-    id<MTLComputeCommandEncoder> encoder = [cmdbuf computeCommandEncoderWithDescriptor:desc];
+    if (stage_sampling) {
+      desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
+      desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = samples->start_of_encoder_sample_index;
+      desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = samples->end_of_encoder_sample_index;
+    }
+    encoder = [cmdbuf computeCommandEncoderWithDescriptor:desc];
     apply_fallback_residency(cmdbuf, encoder, 1);
     params->ret = (obj_handle_t)encoder;
     [desc release];
+  }
+  if (encoder && samples && samples->sample_buffer && !stage_sampling &&
+      [cmdbuf.device supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary] &&
+      [encoder respondsToSelector:@selector(sampleCountersInBuffer:atSampleIndex:withBarrier:)]) {
+    id<MTLCounterSampleBuffer> sb = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
+    if (samples->start_of_encoder_sample_index != MTLCounterDontSample)
+      [(id)encoder sampleCountersInBuffer:sb atSampleIndex:samples->start_of_encoder_sample_index withBarrier:YES];
+    if (samples->end_of_encoder_sample_index != MTLCounterDontSample)
+      attach_end_sample(encoder, sb, samples->end_of_encoder_sample_index);
   }
   return STATUS_SUCCESS;
 }
@@ -7662,7 +7805,8 @@ API_AVAILABLE(macos(26.0)) metal4_structure_descriptor(
       triangles.transformationMatrixBuffer = metal4_range(state, g->transform_buffer, g->transform_offset);
       if (g->transform_buffer && !g->transform_column_major)
         family_needs(9, "acceleration structures containing row-major matrices");
-      triangles.transformationMatrixLayout = g->transform_column_major ? MTLMatrixLayoutColumnMajor : MTLMatrixLayoutRowMajor;
+      triangles.transformationMatrixLayout =
+          (!g->transform_buffer || g->transform_column_major) ? MTLMatrixLayoutColumnMajor : MTLMatrixLayoutRowMajor;
       geometry = triangles;
     }
     geometry.opaque = g->opaque;

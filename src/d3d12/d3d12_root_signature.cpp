@@ -699,7 +699,7 @@ public:
     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)
       SamplerHeapQword = total_qwords++;
     AtomicLocksQword = total_qwords++;
-    UploadQwords = total_qwords;
+    UploadQwords = device_->min_gpu_buffer_alignment > 16 ? ((total_qwords + 3u) & ~3u) : total_qwords;
     StreamOutput = desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
     ParameterSlots = qword_offsets_.size();
     SlotQwordOffsets = qword_offsets_.data();

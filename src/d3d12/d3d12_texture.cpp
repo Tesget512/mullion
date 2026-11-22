@@ -356,8 +356,9 @@ public:
       else if (!pTexture && !device_->GetMTLDevice().hasUnifiedMemory() && IsCpuVisibleHeap(pHeapProps)) {
         if (texture_info.sample_count > 1 || (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
             DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(texture_info.pixel_format))))
-          return FAIL(E_INVALIDARG);
-        flags.set(TextureAllocationFlag::GpuManaged);
+          flags.set(TextureAllocationFlag::CpuInvisible);
+        else
+          flags.set(TextureAllocationFlag::GpuManaged);
       }
       if (Reserved) {
         if (planes > 1)

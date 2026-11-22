@@ -20,6 +20,7 @@
 
 #include "d3d12_pageable.hpp"
 #include <deque>
+#include <functional>
 #include "airconv_ray.h"
 #include "mullion_command_clear.hpp"
 #include "mullion_command_feedback.hpp"
@@ -552,6 +553,7 @@ public:
 
   std::tuple<void *, size_t>
   AllocateGPUHeap(size_t Length, size_t Alignment, bool Spill = true) {
+    Alignment = std::max(Alignment, device_->min_gpu_buffer_alignment);
     auto at = Length ? Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment, Spill) : std::nullopt;
     return {at ? ptr_add(gpu_heap_, *at) : nullptr, at.value_or(0)};
   }
@@ -637,7 +639,10 @@ public:
   }
 
   IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount);
-  IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);
+  IndirectComputeCommandData *EncodeIndirectComputeCommand(
+      MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount,
+      const std::function<void()> &split_pass = {}
+  );
 
   // `Pipeline` is the variant of pPSO that the commands draw with
   IndirectRenderCommandData *EncodeIndirectRenderCommand(

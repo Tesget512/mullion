@@ -1113,7 +1113,12 @@ auto FunctionSignatureBuilder::CreateFunction(
     );
   }
   if (!patch.empty())
-    function_def_tuple.push_back(MDTuple::get(context, {MDString::get(context, "air.patch"), MDString::get(context, patch)}));
+    function_def_tuple.push_back(MDTuple::get(context, {
+        MDString::get(context, "air.patch"),
+        MDString::get(context, patch),
+        MDString::get(context, "air.patch_control_point"),
+        ConstantAsMetadata::get(ConstantInt::get(context, APInt{32, 0})),
+    }));
   if (max_mesh_work_group_size > 0) {
     auto tuple = MDTuple::get(
       context, {MDString::get(context, "air.max_mesh_work_groups"),

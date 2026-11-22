@@ -113,7 +113,7 @@ RasterizeAsLines(State &state) {
 // members and values agree
 template <typename Desc>
 inline SM50_SHADER_BLEND
-ShaderBlend(WMTColorAttachmentBlendInfo &color, const Desc &desc, bool logic) {
+ShaderBlend(WMTColorAttachmentBlendInfo &color, const Desc &desc, bool logic, bool programmable_blending = true) {
   // a format without alpha reads its destination alpha as 1 into the blender (D3D11.3 19.3.4), where Metal reads the
   // channel it stores the format with; SourceAlphaSaturated is min(As, 1 - Ad) for color and 1 for alpha
   if (GET_SWIZZLE_ALPHA(color.pixel_format) == WMTTextureSwizzleOne)
@@ -125,6 +125,8 @@ ShaderBlend(WMTColorAttachmentBlendInfo &color, const Desc &desc, bool logic) {
                 : *factor == WMTBlendFactorOneMinusDestinationAlpha ? WMTBlendFactorZero
                 : *factor == WMTBlendFactorSourceAlphaSaturated     ? saturated
                                                                     : *factor;
+  if (!programmable_blending)
+    return {};
   SM50_SHADER_BLEND blend{};
   auto format = WMTPixelFormat(ORIGINAL_FORMAT(color.pixel_format));
   bool integer = IsIntegerFormat(format);

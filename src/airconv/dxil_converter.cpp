@@ -35,7 +35,9 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LowerAtomic.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include <atomic>
 #include <bit>
+#include <cctype>
 #include <format>
 #include <map>
 #include <optional>
@@ -1595,6 +1597,14 @@ convert_dxil(
       G.deleteBody();
   // module variables in address space 0 belong to each thread, and AIR has none: constants move to the constant
   // address space, the others become variables of the function, set to their initial value each time it runs
+  static std::atomic<uint64_t> next_sanitized_global_id{0};
+  auto sanitize_global_name = [&](llvm::StringRef raw) {
+    std::string out = "dxil_g" + std::to_string(next_sanitized_global_id.fetch_add(1, std::memory_order_relaxed)) + "_";
+    for (unsigned char c : raw)
+      if (std::isalnum(c) || c == '_')
+        out.push_back(char(c));
+    return out;
+  };
   auto kept = (*module)->getFunction(name);
   for (auto &G : make_early_inc_range((*module)->globals())) {
     if (G.isDeclaration() || G.getAddressSpace() || !kept)
@@ -1602,8 +1612,8 @@ convert_dxil(
     Value *to;
     if (G.isConstant()) {
       to = new GlobalVariable(
-          **module, G.getValueType(), true, GlobalValue::InternalLinkage, G.getInitializer(), G.getName(), nullptr,
-          GlobalValue::NotThreadLocal, (unsigned)air::AddressSpace::constant
+          **module, G.getValueType(), true, GlobalValue::InternalLinkage, G.getInitializer(),
+          sanitize_global_name(G.getName()), nullptr, GlobalValue::NotThreadLocal, (unsigned)air::AddressSpace::constant
       );
     } else {
       IRBuilder<> ir(&*kept->getEntryBlock().getFirstInsertionPt());
@@ -1619,9 +1629,17 @@ convert_dxil(
   for (auto &G : (*module)->globals())
     if (G.getAddressSpace() == (unsigned)air::AddressSpace::threadgroup && G.isDeclaration())
       G.setInitializer(UndefValue::get(G.getValueType()));
-  for (auto &G : (*module)->globals())
-    if (!G.isDeclaration())
+  for (auto &G : (*module)->globals()) {
+    if (!G.isDeclaration()) {
       G.setLinkage(GlobalValue::InternalLinkage);
+      auto gname = G.getName();
+      bool clean = !gname.empty() && std::all_of(gname.begin(), gname.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '_' || c == '.';
+      });
+      if (!clean)
+        G.setName(sanitize_global_name(gname));
+    }
+  }
   for (auto &md : make_early_inc_range((*module)->named_metadata()))
     (*module)->eraseNamedMetadata(&md);
   (*module)->setDataLayout(ctx.module.getDataLayout());
@@ -2659,7 +2677,8 @@ convert_dxil(
     // Metal's half sums count the helper lanes a branch leaves out; given the identity, they add nothing
     if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && v->getType()->isHalfTy())
       v = ir.CreateSelect(simd("simd_is_helper_thread", ir.getInt1Ty(), {}), identity, v);
-    if (v->getType()->getPrimitiveSizeInBits() != 64 && !group)
+    if (v->getType()->getPrimitiveSizeInBits() != 64 && !group &&
+        !(prefix && name == "sum" && v->getType()->isFloatingPointTy() && !air.HasAtomicMinMax64()))
       return simd(prefix ? "simd_prefix_exclusive_" + name : "simd_" + name, v->getType(), {v}, v->getType(), sign);
     auto lane = prefix ? lane_index() : nullptr;
     return over_lanes(

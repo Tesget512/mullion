@@ -464,8 +464,8 @@ public:
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and
-  // the lock table
-  static constexpr uint32_t kMaxUploadQwords = D3D12_MAX_ROOT_COST + 3;
+  // the lock table, rounded up to a 32-byte (4-qword) boundary for non-Apple7 alignment
+  static constexpr uint32_t kMaxUploadQwords = ((D3D12_MAX_ROOT_COST + 3) + 3u) & ~3u;
 
   size_t NumStaticSamplers;
   uint64_t const *EncodedStaticSamplers;
@@ -1061,6 +1061,7 @@ public:
   // the scratch area each list's indirect stream output commands share, from D3D11's start (kStagingBlockSize): a
   // command that lacked room was not run, and grows it for lists recorded later
   std::atomic<uint64_t> so_scratch_budget = kStagingBlockSize;
+  size_t min_gpu_buffer_alignment = 1;
 };
 
 // D3D12CreateDevice on a Mullion adapter: the adapter's device where it reaches `MinimumFeatureLevel`, E_INVALIDARG

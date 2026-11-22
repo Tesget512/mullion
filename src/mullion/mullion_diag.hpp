@@ -61,7 +61,7 @@ struct TimestampSamples {
     };
     std::unique_lock<mullion::mutex> lock(mutex);
     if (!made)
-      for (limit = 1; make(limit * 2); limit *= 2)
+      for (limit = 1; limit < 4096 && make(limit * 2); limit *= 2)
         ;
     for (;;) {
       if (!free.empty()) {

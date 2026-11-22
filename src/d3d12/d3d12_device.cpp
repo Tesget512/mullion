@@ -339,6 +339,7 @@ public:
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
         shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())) {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
+    min_gpu_buffer_alignment = adapter_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) ? 1 : 32;
     if (GetMTLDevice().supportsPlacementSparse())
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
         if (GetMTLDevice().sparseTileSizeInBytes(page) == D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
@@ -969,7 +970,7 @@ public:
           "d3d12.allowFeatureLevel12WithoutSparse",
           !metal.supportsFamily(WMTGPUFamilyApple7) && metal.supportsFamily(WMTGPUFamilyMetal3)
       );
-      auto max_level = !o.OutputMergerLogicOp ? D3D_FEATURE_LEVEL_11_0
+      auto max_level = (!allow_fl12_without_sparse && !o.OutputMergerLogicOp) ? D3D_FEATURE_LEVEL_11_0
                        : (!allow_fl12_without_sparse && o.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2) ||
                                o.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2 || !o.TypedUAVLoadAdditionalFormats
                            ? D3D_FEATURE_LEVEL_11_1
@@ -1018,7 +1019,7 @@ public:
 #ifdef MULLION_NO_PRIVATE_API
       out->OutputMergerLogicOp = FALSE;
 #else
-      out->OutputMergerLogicOp = TRUE;
+      out->OutputMergerLogicOp = metal.supportsFamily(WMTGPUFamilyApple7) ? TRUE : FALSE;
 #endif
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
       // placement sparse resources carry tier 3: a reserved 3D texture is a placement sparse 3D texture, whose tiles
@@ -1298,7 +1299,7 @@ public:
       if (NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS10>(pFeatureData, DataSize) != S_OK)
         return E_INVALIDARG;
       reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS10 *>(pFeatureData)->VariableRateShadingSumCombinerSupported =
-          TRUE;
+          report_emulated_features ? TRUE : FALSE;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS14: {

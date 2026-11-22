@@ -747,6 +747,14 @@ struct linear_texture_desc {
   return result;
 }
 
+inline float unpack_d24_unorm(uint code) {
+  float n = float(code & kD24UnormMax);
+  float d = float(kD24UnormMax);
+  float q = precise::divide(n, d);
+  float r = precise::fma(q, -d, n);
+  return precise::fma(r, precise::divide(1.0f, d), q);
+}
+
 [[fragment]] depth_stencil_out fs_copy_from_buffer_d24s8(
   present_data input [[stage_in]],
   device char* buffer [[buffer(kCustomBufferArgumentIndex0)]],
@@ -757,7 +765,7 @@ struct linear_texture_desc {
   uint buffer_offset = pos.x * sizeof(uint) 
                         + pos.y * desc.bytes_per_row;
   uint data = *reinterpret_cast<device uint *>(buffer + buffer_offset);
-  result.depth = precise::divide(float(data & kD24UnormMax), float(kD24UnormMax));
+  result.depth = unpack_d24_unorm(data);
   result.stencil = data >> 24;
   return result;
 }
@@ -1606,8 +1614,7 @@ static void ray_trace(thread MullionRayContext &parent, thread SM50_RAY_TRACE &t
     device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
     constant uint2 &pitches [[buffer(2)]], uint2 pos [[thread_position_in_grid]]) {
   uint code = *(device const uint *)(src + ulong(pos.y) * pitches.x + pos.x * sizeof(uint));
-  *(device float *)(dst + ulong(pos.y) * pitches.y + pos.x * sizeof(float)) =
-      precise::divide(float(code & kD24UnormMax), float(kD24UnormMax));
+  *(device float *)(dst + ulong(pos.y) * pitches.y + pos.x * sizeof(float)) = unpack_d24_unorm(code);
 }
 
 [[kernel]] void cs_pack_d24(

@@ -1572,17 +1572,29 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::SpatialUpscale: {
       auto data = static_cast<SpatialUpscaleData *>(current);
+      const bool use_scaler_fence = device_.supportsFamily(WMTGPUFamilyApple7);
 
       auto begin_scaler = scaler_boundary(false);
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
+      if (use_scaler_fence)
+        begin_scaler.updateFence(data->scaler->fence());
       begin_scaler.endEncoding();
 
-      cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, data->scaler->fence());
+      if (!use_scaler_fence)
+        barrierOnQueue(cmdbuf);
+
+      cmdbuf.encodeSpatialScale(
+          data->scaler->scaler(), data->backbuffer, data->upscaled,
+          use_scaler_fence ? data->scaler->fence() : WMT::Fence{}
+      );
+
+      if (!use_scaler_fence)
+        barrierOnQueue(cmdbuf);
 
       auto end_scaler = scaler_boundary(true);
-      end_scaler.waitForFence(data->scaler->fence());
+      if (use_scaler_fence)
+        end_scaler.waitForFence(data->scaler->fence());
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
       end_scaler.endEncoding();
@@ -1604,20 +1616,29 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::TemporalUpscale: {
       auto data = static_cast<TemporalUpscaleData *>(current);
+      const bool use_scaler_fence = device_.supportsFamily(WMTGPUFamilyApple7);
 
       auto begin_scaler = scaler_boundary(false);
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
+      if (use_scaler_fence)
+        begin_scaler.updateFence(data->scaler->fence());
       begin_scaler.endEncoding();
+
+      if (!use_scaler_fence)
+        barrierOnQueue(cmdbuf);
 
       cmdbuf.encodeTemporalScale(
           data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure,
-          data->scaler->fence(), data->props
+          use_scaler_fence ? data->scaler->fence() : WMT::Fence{}, data->props
       );
 
+      if (!use_scaler_fence)
+        barrierOnQueue(cmdbuf);
+
       auto end_scaler = scaler_boundary(true);
-      end_scaler.waitForFence(data->scaler->fence());
+      if (use_scaler_fence)
+        end_scaler.waitForFence(data->scaler->fence());
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
       end_scaler.endEncoding();

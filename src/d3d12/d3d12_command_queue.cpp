@@ -1783,8 +1783,39 @@ public:
         case EncoderType::Upscale: {
           // MetalFX after all the work before it, and the work after it after MetalFX: an encoder that waits for
           // the queue's fences updates the scaler's, which MetalFX waits for and updates, and one that waits for that
-          // updates the queue's (as the D3D11 context's scaler boundaries)
+          // updates the queue's (as the D3D11 context's scaler boundaries).
+          // On non-Apple7 discrete GPUs (AMDRadeonX6000MTLDriver), MetalFX ignores scaler.fence on untracked textures,
+          // so surround MetalFX encodes with shared-event signal/wait barriers instead.
           auto data = static_cast<UpscaleEncoderData *>(current);
+          if constexpr (!Metal4) {
+            if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7)) {
+              if (diag::trace_encoders)
+                scope.inflight->physical[WMTMetal4Blit] += 2;
+              auto begin = cmdbuf.blitCommandEncoder();
+              WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
+              begin.endEncoding();
+              auto ev = ++alias_value_;
+              cmdbuf.encodeSignalEvent(alias_event_, ev);
+              cmdbuf.encodeWaitForEvent(alias_event_, ev);
+              if (data->temporal) {
+                cmdbuf.encodeTemporalScale(
+                    data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
+                    WMT::Fence{}, data->props
+                );
+              } else {
+                auto args = data->denoise;
+                args.fence = 0;
+                cmdbuf.encodeDenoisedScale(data->denoised->scaler(), args);
+              }
+              ev = ++alias_value_;
+              cmdbuf.encodeSignalEvent(alias_event_, ev);
+              cmdbuf.encodeWaitForEvent(alias_event_, ev);
+              auto end = cmdbuf.blitCommandEncoder();
+              end.updateFence(WMT::Fence(fence_));
+              end.endEncoding();
+              break;
+            }
+          }
           WMT::Fence scaler_fence = data->temporal ? data->temporal->fence() : data->denoised->fence();
           if (diag::trace_encoders)
             scope.inflight->physical[WMTMetal4Blit] += 2;

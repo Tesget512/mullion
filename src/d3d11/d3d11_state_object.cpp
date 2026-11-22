@@ -340,14 +340,17 @@ public:
         attachment_desc.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
       }
       if (attachment_desc.pixel_format != WMTPixelFormatInvalid)
-        blend[rt] = ShaderBlend(attachment_desc, renderTarget, logic);
+        blend[rt] = ShaderBlend(
+            attachment_desc, renderTarget, logic, m_parent->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7)
+        );
     }
     // Metal takes no alpha-to-coverage with an integer target 0, and takes it from the color the fragment function
     // returns, which a target 0 the pixel shader blends itself (ShaderBlend) has blended: the pixel shader makes the
     // coverage then
     info->alpha_to_coverage_enabled = desc_.AlphaToCoverageEnable &&
                                       !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(info->colors[0].pixel_format))) &&
-                                      !blend[0].blend;
+                                      !blend[0].blend &&
+                                      m_parent->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7);
     return blend;
   }
 
