@@ -1957,23 +1957,30 @@ public:
     );
     if (!parts)
       return;
-    auto [Mapped, Offset] = allocator_->AllocateGPUHeap(sizeof(View) + sizeof(Args), 16);
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(Mapped, sizeof(View) + sizeof(Args), "geometry inputs", sizeof(View),
+    // The index view and draw arguments are bound separately as Metal constant buffers.
+    const auto args_at = align(sizeof(View), std::max<size_t>(16, device_->min_gpu_buffer_alignment));
+    auto [Mapped, Offset] = allocator_->AllocateGPUHeap(args_at + sizeof(Args), 16);
+    if (!Mapped)
+      return;
+    if (allocator_->records_) {
+      memset(static_cast<char *>(Mapped) + sizeof(View), 0, args_at - sizeof(View));
+      allocator_->RecordGPUHeap(Mapped, args_at + sizeof(Args), "geometry inputs", args_at,
                                 predication_region_ ? sizeof(uint32_t) : 0);
+    }
     memcpy(Mapped, &View, sizeof(View));
-    memcpy(reinterpret_cast<char *>(Mapped) + sizeof(View), &Args, sizeof(Args));
+    memcpy(static_cast<char *>(Mapped) + args_at, &Args, sizeof(Args));
+    const auto args_offset = Offset + args_at;
     // the object stage reads the vertex count from the arguments' first word, so a skipped draw has none
     if (predication_region_)
-      predicated_.push_back({uint32_t((Offset + sizeof(View)) / 4), reinterpret_cast<const uint32_t *>(&Args)[0], 0});
+      predicated_.push_back({uint32_t(args_offset / 4), reinterpret_cast<const uint32_t *>(&Args)[0], 0});
     bool mesh_only = MeshOnly();
     auto stage = mesh_only ? WMTRenderCommandSetMeshBuffer : WMTRenderCommandSetObjectBuffer;
     EncodeBuffer(stage, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
-    EncodeBuffer(stage, Offset + sizeof(View), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+    EncodeBuffer(stage, args_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
     auto draw = [&] {
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_geometry_draw>();
       cmd.type = mesh_only ? WMTRenderCommandMullionMeshDraw : WMTRenderCommandMullionGeometryDraw;
-      cmd.draw_arguments_offset = Offset + sizeof(View);
+      cmd.draw_arguments_offset = args_offset;
       cmd.warp_count = warps;
       cmd.instance_count = Args.InstanceCount;
       cmd.vertex_per_warp = vertex_per_warp;
