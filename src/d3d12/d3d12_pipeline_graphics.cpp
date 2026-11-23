@@ -160,6 +160,43 @@ constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
     WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue | WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
 };
 
+// User values in a traditional stage interface keep their D3D register and lanes. Metal's field names are not a
+// substitute for validating that those lanes carry the declared semantic.
+static HRESULT
+ValidateVertexPixelUserSignature(const D3D12_SHADER_BYTECODE &vs, const D3D12_SHADER_BYTECODE &ps) {
+  using namespace microsoft;
+  CSignatureParser outputs, inputs;
+  if (FAILED(DXBCGetOutputSignature(vs.pShaderBytecode, &outputs)) ||
+      FAILED(DXBCGetInputSignature(ps.pShaderBytecode, &inputs))) {
+    ERR("CreatePipelineState: could not read VS output or PS input signature");
+    return E_INVALIDARG;
+  }
+  const D3D11_SIGNATURE_PARAMETER *out, *in;
+  const auto num_out = outputs.GetParameters(&out), num_in = inputs.GetParameters(&in);
+  for (uint32_t i = 0; i < num_in; i++) {
+    const auto &input = in[i];
+    if (input.SystemValue != D3D10_SB_NAME_UNDEFINED || input.Register == ~0u)
+      continue;
+    bool matched = false;
+    for (uint32_t j = 0; j < num_out; j++) {
+      const auto &output = out[j];
+      if (output.SystemValue == D3D10_SB_NAME_UNDEFINED && output.Register == input.Register &&
+          output.SemanticIndex == input.SemanticIndex && !strcasecmp(output.SemanticName, input.SemanticName) &&
+          output.ComponentType == input.ComponentType && (output.Mask & input.Mask) == input.Mask &&
+          !(output.NeverWrites_Mask & input.AlwaysReads_Mask & input.Mask)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      ERR("CreatePipelineState: incompatible VS output for PS input ", input.SemanticName, "[", input.SemanticIndex,
+          "] at register ", input.Register, ", mask ", uint32_t(input.Mask));
+      return E_INVALIDARG;
+    }
+  }
+  return S_OK;
+}
+
 // the scalar varyings a pixel shader takes from the stage before it, of the 124 Metal passes (its input signature: what
 // is neither generated nor the position)
 static uint32_t
@@ -1658,6 +1695,8 @@ public:
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     bool mesh = tessellation || geometry_shader || mesh_shader;
+    if (!mesh && pDesc->PS.pShaderBytecode && FAILED(hr = ValidateVertexPixelUserSignature(pDesc->VS, pDesc->PS)))
+      return hr;
     // a vertex shader's triangles at one raster sample, which Metal rasterizes at the pixel's center: the mesh stage
     // passes on the hull of the pixels each touches, and the pixel shader tests none of them (and so discards
     // none, which keeps Metal's hidden surface removal). a pixel shader that reads its inputs at each vertex needs the
