@@ -1368,6 +1368,8 @@ llvm::Error convert_dxbc_vertex_shader(
   uint32_t max_output_register = pShaderInternal->max_output_register;
   SM50_SHADER_IA_INPUT_LAYOUT_DATA *ia_layout = nullptr;
   args_get_data<SM50_SHADER_IA_INPUT_LAYOUT, SM50_SHADER_IA_INPUT_LAYOUT_DATA>(pArgs, &ia_layout);
+  SM50_SHADER_VARYING_LAYOUT_DATA *varying_layout = nullptr;
+  args_get_data<SM50_SHADER_VARYING_LAYOUT, SM50_SHADER_VARYING_LAYOUT_DATA>(pArgs, &varying_layout);
   SM50_SHADER_GS_PASS_THROUGH_DATA *gs_passthrough = nullptr;
   bool rasterization_disabled =
       args_get_data<SM50_SHADER_GS_PASS_THROUGH, SM50_SHADER_GS_PASS_THROUGH_DATA>(pArgs, &gs_passthrough) &&
@@ -1398,15 +1400,19 @@ llvm::Error convert_dxbc_vertex_shader(
     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
     sig_ctx.ia_layout = ia_layout;
     sig_ctx.skip_vertex_output = rasterization_disabled;
+    sig_ctx.varying_layout = varying_layout;
     for (auto &p : pShaderInternal->signature_handlers) {
       p(sig_ctx);
     }
 
-    for (auto& out : pShaderInternal->output_signature) {
-      if(out.isSystemValue()) continue;
-      auto types = pShaderInternal->register_types(out.reg(), out.componentType());
-      for (unsigned c = 0; c < 4; c++)
-        func_signature.DefineOutput(air::OutputVertex{.user = varying_name(out.reg(), c), .type = varying_type(types[c])});
+    if (!varying_layout) {
+      for (auto &out : pShaderInternal->output_signature) {
+        if (out.isSystemValue())
+          continue;
+        auto types = pShaderInternal->register_types(out.reg(), out.componentType());
+        for (unsigned c = 0; c < 4; c++)
+          func_signature.DefineOutput(air::OutputVertex{.user = varying_name(out.reg(), c), .type = varying_type(types[c])});
+      }
     }
   }
   uint32_t vertex_idx = func_signature.DefineInput(air::InputVertexID{});

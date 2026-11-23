@@ -83,10 +83,13 @@ void handle_signature_vs(
   auto &func_signature = sm50_shader->func_signature;
   auto varyings = [&](uint32_t reg, RegisterComponentType declared) {
     define_varyings(sm50_shader, reg, declared, [&](unsigned c, std::string name, air::MSLScalerOrVectorType type) {
-      uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{.user = name, .type = type});
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
+        if (auto layout = ctx.varying_layout;
+            layout && reg < std::size(layout->masks) && !(layout->masks[reg] & (1u << c)))
+          return;
+        auto assigned_index = ctx.func_signature.DefineOutput(OutputVertex{.user = name, .type = type});
         ctx.epilogue >> pop_output_reg(reg, 1 << c, assigned_index);
       });
     });

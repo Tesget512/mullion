@@ -452,6 +452,7 @@ struct SignatureContext {
   bool shader_blends_dual_source;
   bool disable_depth_output;
   bool skip_vertex_output;
+  const SM50_SHADER_VARYING_LAYOUT_DATA *varying_layout = nullptr;
   uint32_t pull_mode_reg_mask;
   // centroid inputs are interpolated in the shader (llvm::air::AIRBuilder::CentroidCoverage)
   bool pull_centroids;

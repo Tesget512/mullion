@@ -1758,6 +1758,8 @@ convert_pass_through_geometry_shader(
 ) {
   SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
   args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data);
+  SM50_SHADER_VARYING_LAYOUT_DATA *varying_layout = nullptr;
+  args_get_data<SM50_SHADER_VARYING_LAYOUT, SM50_SHADER_VARYING_LAYOUT_DATA>(pArgs, &varying_layout);
   auto primitive = (D3D10_SB_PRIMITIVE)pso_data->input_primitive;
   bool strip = pso_data->strip_topology;
   auto own = own_vertices(primitive);
@@ -1825,6 +1827,9 @@ convert_pass_through_geometry_shader(
       continue;
     auto component_types = pVertexStage->register_types(element.reg(), element.componentType());
     for (uint32_t c = 0; c < 4; c++) {
+      if (varying_layout && element.reg() < std::size(varying_layout->masks) &&
+          !(varying_layout->masks[element.reg()] & (1u << c)))
+        continue;
       varyings.push_back({element.reg(), c, (uint32_t)varyings.size()});
       func_signature.DefineMeshVertexOutput(air::OutputMeshData{
           .user = varying_name(element.reg(), c), .type = varying_type(component_types[c]), .index = varyings.back().index

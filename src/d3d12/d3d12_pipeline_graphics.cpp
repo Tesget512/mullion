@@ -163,7 +163,9 @@ constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
 // User values in a traditional stage interface keep their D3D register and lanes. Metal's field names are not a
 // substitute for validating that those lanes carry the declared semantic.
 static HRESULT
-ValidateVertexPixelUserSignature(const D3D12_SHADER_BYTECODE &vs, const D3D12_SHADER_BYTECODE &ps) {
+BuildVertexPixelUserLayout(
+    const D3D12_SHADER_BYTECODE &vs, const D3D12_SHADER_BYTECODE &ps, SM50_SHADER_VARYING_LAYOUT_DATA &layout
+) {
   using namespace microsoft;
   CSignatureParser outputs, inputs;
   if (FAILED(DXBCGetOutputSignature(vs.pShaderBytecode, &outputs)) ||
@@ -181,6 +183,7 @@ ValidateVertexPixelUserSignature(const D3D12_SHADER_BYTECODE &vs, const D3D12_SH
     for (uint32_t j = 0; j < num_out; j++) {
       const auto &output = out[j];
       if (output.SystemValue == D3D10_SB_NAME_UNDEFINED && output.Register == input.Register &&
+          input.Register < std::size(layout.masks) &&
           output.SemanticIndex == input.SemanticIndex && !strcasecmp(output.SemanticName, input.SemanticName) &&
           output.ComponentType == input.ComponentType && (output.Mask & input.Mask) == input.Mask &&
           !(output.NeverWrites_Mask & input.AlwaysReads_Mask & input.Mask)) {
@@ -193,7 +196,13 @@ ValidateVertexPixelUserSignature(const D3D12_SHADER_BYTECODE &vs, const D3D12_SH
           "] at register ", input.Register, ", mask ", uint32_t(input.Mask));
       return E_INVALIDARG;
     }
+    // AlwaysReads is not a may-read mask. Keep declared lanes used by explicit evaluation too.
+    layout.masks[input.Register] |= input.Mask;
   }
+  for (uint32_t i = 0; i < num_out; i++)
+    if (out[i].SystemValue != D3D10_SB_NAME_UNDEFINED && out[i].Register < std::size(layout.masks))
+      layout.masks[out[i].Register] = 0xf;
+
   return S_OK;
 }
 
@@ -571,6 +580,9 @@ CompileFunction(
       hash(bool(pixel), conservative, amplified, triangles, slices, flat, noperspective, barycentrics);
       break;
     }
+    case SM50_SHADER_VARYING_LAYOUT:
+      hash(((SM50_SHADER_VARYING_LAYOUT_DATA *)arg)->masks);
+      break;
     default:
       ERR("Unknown shader compilation argument: ", arg->type);
       return {};
@@ -844,6 +856,7 @@ protected:
     SM50_SHADER_STREAM_OUTPUT_DATA so;
     bool stream_output;
     SM50_SHADER_COMMON_DATA common;
+    SM50_SHADER_VARYING_LAYOUT_DATA varying_layout{};
     WMTMeshRenderPipelineInfo info;
     WMT::Reference<WMT::Function> ps;
     D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
@@ -929,9 +942,12 @@ protected:
   ) {
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
     auto VS = Bytecode(in.vs);
+    auto layout = in.varying_layout;
+    layout.next = &pso_gs;
+    void *arguments = layout.type == SM50_SHADER_VARYING_LAYOUT ? static_cast<void *>(&layout) : &pso_gs;
     return CompileFunction(
         device_, this, in.root_signature.ptr(), std::array{VS, GS},
-        RootSignature(rootsig, in.root_signature.ptr(), &pso_gs), "gs_main",
+        RootSignature(rootsig, in.root_signature.ptr(), arguments), "gs_main",
         [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t vs, gs;
           int result = shader_vs.Get(VS, vs, error) && shader_gs.Get(GS, gs, error)
@@ -1695,7 +1711,10 @@ public:
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     bool mesh = tessellation || geometry_shader || mesh_shader;
-    if (!mesh && pDesc->PS.pShaderBytecode && FAILED(hr = ValidateVertexPixelUserSignature(pDesc->VS, pDesc->PS)))
+    SM50_SHADER_VARYING_LAYOUT_DATA varying_layout{};
+    const bool project_varyings = !mesh && pDesc->PS.pShaderBytecode;
+    varying_layout.type = SM50_SHADER_VARYING_LAYOUT;
+    if (project_varyings && FAILED(hr = BuildVertexPixelUserLayout(pDesc->VS, pDesc->PS, varying_layout)))
       return hr;
     // a vertex shader's triangles at one raster sample, which Metal rasterizes at the pixel's center: the mesh stage
     // passes on the hull of the pixels each touches, and the pixel shader tests none of them (and so discards
@@ -1883,6 +1902,8 @@ public:
       in->so = so_data;
       in->stream_output = stream_output;
       in->common = common;
+      if (project_varyings)
+        in->varying_layout = varying_layout;
       in->ps = ps_func;
       in->clip_distance_varyings = clips;
       in->cull_distance_varyings = culls;
@@ -2016,7 +2037,8 @@ public:
         device_->Defer(deferred, library_key);
       }
     } else if (!tessellation) {
-      data_ia_layout.next = &clip_data;
+      varying_layout.next = &clip_data;
+      data_ia_layout.next = project_varyings ? static_cast<void *>(&varying_layout) : &clip_data;
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
       auto vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
       if (!vs_func)
