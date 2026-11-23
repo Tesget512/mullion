@@ -7,6 +7,7 @@
 //   the pixel center, D3D11.3 22.3.25);
 // - clip and cull distances, read as inputs (15.4.3).
 // every case draws one triangle over the target and is scissored to a column of its own.
+// argv[2] selects one case; the field and component boundary probes run only when selected.
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <cfloat>
@@ -26,6 +27,7 @@ Many vs_many(uint id : SV_VertexID) {
   return v;
 }
 float4 ps_many(Many v) : SV_Target { return float4(MANY_SUM, 0, 0, 0); }
+float4 ps_budget(Many v) : SV_Target { return float4(MANY_SUM, v.pos.xy, v.pos.z + v.pos.w); }
 
 struct Kinds {
   float4 pos : SV_Position;
@@ -97,19 +99,43 @@ main(int argc, char **argv) {
     printf("skipped: dxcompiler.dll not found\n");
     return 77;
   }
-  // 31 registers of four scalars beside the position: Metal passes 124 components to a pixel shader, Direct3D 128
+  // The largest signatures have 31 user registers and one position register.
   const UINT size = 20, many = 124, column = 4;
+  const char *selected = argc > 2 ? argv[2] : nullptr;
+  struct Budget {
+    const char *name;
+    UINT fields, lanes;
+  };
+  const Budget budgets[] = {
+      {"field-fit", 31, 1}, {"field-over", 32, 1},
+      {"component-fit", 30, 4}, {"component-over", 31, 4},
+  };
+  const Budget *budget = nullptr;
+  for (const auto &b : budgets)
+    if (selected && !strcmp(selected, b.name))
+      budget = &b;
+  const UINT field_count = budget ? budget->fields : many;
+  const UINT lanes = budget ? budget->lanes : 1;
   const int a_offset[2] = {4, -8}, b_offset[2] = {-8, 4};
   const float f_value = 1.5f, g_value = -2.25f;
   std::string fields, set, sum = "0";
-  auto attribute = [](UINT n) { return (n * 7) % 13; };
   UINT many_sum = 0;
-  for (UINT n = 0; n < many; n++) {
-    auto name = "a" + std::to_string(n);
-    fields += "float " + name + " : A" + std::to_string(n) + "; ";
-    set += "v." + name + " = " + std::to_string(attribute(n)) + "; ";
-    sum += " + v." + name + " * " + std::to_string(n + 1);
-    many_sum += attribute(n) * (n + 1);
+  for (UINT field = 0; field < field_count; field++) {
+    auto name = "a" + std::to_string(field);
+    fields += (lanes == 4 ? "float4 " : "float ") + name + " : A" + std::to_string(field) + "; ";
+    set += "v." + name + " = " + (lanes == 4 ? "float4(" : "");
+    for (UINT lane = 0; lane < lanes; lane++) {
+      const UINT n = field * lanes + lane, value = (n * 7) % 13 + (budget ? 1 : 0);
+      if (lane)
+        set += ", ";
+      set += std::to_string(value);
+      auto ref = "v." + name;
+      if (lanes == 4)
+        ref += std::string(".") + "xyzw"[lane];
+      sum += " + " + ref + " * " + std::to_string(n + 1);
+      many_sum += value * (n + 1);
+    }
+    set += lanes == 4 ? "); " : "; ";
   }
   auto pair = [](const int *v) { return std::to_string(v[0]) + ", " + std::to_string(v[1]); };
   std::vector<std::string> defines = {
@@ -127,7 +153,8 @@ main(int argc, char **argv) {
     float tolerance;
     Pixel (*want)(float x, float y, const Context &c);
     ComPtr<ID3D12PipelineState> pso;
-  } cases[] = {
+  };
+  std::vector<Case> cases = {
       {"many", "vs_many", "ps_many", constant, [](float, float, const Context &c) { return Pixel{{c.many_sum, 0, 0, 0}}; }},
       {"kinds", "vs_kinds", "ps_kinds", constant, [](float, float, const Context &c) { return Pixel{{c.f, 1, 1, c.g}}; }},
       {"narrow", "vs_wide", "ps_narrow", constant, [](float, float, const Context &) { return Pixel{{1, 2, 7, 9}}; }},
@@ -138,15 +165,30 @@ main(int argc, char **argv) {
        }},
       {"distances", "vs_distances", "ps_distances", constant, [](float, float, const Context &) { return Pixel{{3, 8, 5, 6}}; }},
   };
+  if (budget) {
+    cases = {{budget->name, "vs_many", "ps_budget", constant,
+              [](float x, float y, const Context &c) { return Pixel{{c.many_sum, x, y, 1}}; }}};
+  } else if (selected) {
+    auto match = std::find_if(cases.begin(), cases.end(), [&](const Case &c) { return !strcmp(selected, c.name); });
+    if (match == cases.end()) {
+      printf("unknown varying case: %s\n", selected);
+      return 2;
+    }
+    Case one = *match;
+    cases.assign(1, one);
+  }
+
   ComPtr<ID3D12Device> device;
   CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   auto rs = root_signature(device.Get(), {});
   for (auto &c : cases) {
     auto vs = compiler.compile(hlsl, c.vs, "vs", defines), ps = compiler.compile(hlsl, c.ps, "ps", defines);
     if (vs.empty() || ps.empty()) {
-      printf("failed: the %s case does not compile\n", c.name);
+      printf("failed: %s HLSL compile (VS=%zu, PS=%zu bytes)\n", c.name, vs.size(), ps.size());
       return 1;
     }
+    printf("%s: %s shaders compiled (VS=%zu, PS=%zu bytes)\n", c.name, compiler.dxc ? "DXIL" : "DXBC", vs.size(), ps.size());
+    fflush(stdout);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = rs.Get();
     desc.VS = bytecode(vs);
@@ -159,10 +201,29 @@ main(int argc, char **argv) {
     desc.NumRenderTargets = 1;
     desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
     desc.SampleDesc.Count = 1;
-    if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&c.pso)))) {
-      printf("failed: no pipeline for the %s case\n", c.name);
+    const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&c.pso));
+    if (FAILED(hr)) {
+      printf("failed: %s CreateGraphicsPipelineState hr=0x%08lx; no draw\n", c.name, (unsigned long)hr);
       return 1;
     }
+  }
+
+  // The actual triangle is in slots 0, 2, 4. Treating the first three slots as a triangle gives degenerate coverage.
+  const uint16_t indices[] = {0, 3, 1, 3, 2, 3};
+  ComPtr<ID3D12Resource> index_buffer;
+  D3D12_INDEX_BUFFER_VIEW index_view{};
+  if (std::any_of(cases.begin(), cases.end(), [](const Case &c) { return !strcmp(c.name, "narrow"); })) {
+    index_buffer = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(indices), D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!index_buffer) {
+      printf("failed: create index buffer\n");
+      return 1;
+    }
+    const D3D12_RANGE no_read{0, 0}, written{0, sizeof(indices)};
+    void *mapped;
+    CHECK(index_buffer->Map(0, &no_read, &mapped));
+    memcpy(mapped, indices, sizeof(indices));
+    index_buffer->Unmap(0, &written);
+    index_view = {index_buffer->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT};
   }
 
   const UINT64 row = (size * sizeof(Pixel) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) &
@@ -192,41 +253,71 @@ main(int argc, char **argv) {
   D3D12_VIEWPORT viewport{0, 0, (float)size, (float)size, 0, 1};
   commands->RSSetViewports(1, &viewport);
   commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-  commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  for (UINT c = 0; c < std::size(cases); c++) {
-    D3D12_RECT scissor{(LONG)(c * column), 0, (LONG)((c + 1) * column), (LONG)size};
-    commands->RSSetScissorRects(1, &scissor);
+  const float clear[] = {-100.f, -100.f, -100.f, -100.f};
+  commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
+  struct Draw {
+    UINT test, left, right;
+    bool adjacency;
+  };
+  std::vector<Draw> draws;
+  for (UINT c = 0; c < cases.size(); c++) {
+    const UINT count = !strcmp(cases[c].name, "narrow") ? 2 : 1;
+    const UINT width = column / count;
     commands->SetPipelineState(cases[c].pso.Get());
-    commands->DrawInstanced(3, 1, 0, 0);
+    for (UINT i = 0; i < count; i++) {
+      const Draw draw{c, c * column + i * width, c * column + (i + 1) * width, i == 1};
+      D3D12_RECT scissor{(LONG)draw.left, 0, (LONG)draw.right, (LONG)size};
+      commands->RSSetScissorRects(1, &scissor);
+      if (draw.adjacency) {
+        commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ);
+        commands->IASetIndexBuffer(&index_view);
+        commands->DrawIndexedInstanced((UINT)std::size(indices), 1, 0, 0, 0);
+      } else {
+        commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        commands->DrawInstanced(3, 1, 0, 0);
+      }
+      draws.push_back(draw);
+    }
   }
   transition(commands.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
   D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT},
       src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
   dst.PlacedFootprint = {0, {DXGI_FORMAT_R32G32B32A32_FLOAT, size, size, 1, (UINT)row}};
   commands->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  CHECK(forget(readback.Get()));
+  printf("submitting %zu draw(s)\n", draws.size());
+  fflush(stdout);
   CHECK(submit(device.Get(), queue.Get(), commands.Get()));
   uint8_t *pixels;
   CHECK(readback->Map(0, nullptr, (void **)&pixels));
 
   unsigned failures = 0;
-  for (UINT y = 0; y < size; y++)
-    for (UINT x = 0; x < column * std::size(cases); x++) {
-      auto &c = cases[x / column];
-      auto &got = reinterpret_cast<const Pixel *>(pixels + row * y)[x];
-      auto want = c.want(x + 0.5f, y + 0.5f, context);
-      bool wrong = false;
-      for (UINT i = 0; i < 4; i++)
-        wrong |= !(std::fabs(got.v[i] - want.v[i]) <= c.tolerance * std::max(1.f, std::fabs(want.v[i])));
-      if (wrong && failures++ < 12)
-        printf(
-            "%s at %u,%u: %g %g %g %g, want %g %g %g %g\n", c.name, x, y, got.v[0], got.v[1], got.v[2], got.v[3],
-            want.v[0], want.v[1], want.v[2], want.v[3]
-        );
-    }
+  for (const auto &draw : draws) {
+    const auto &c = cases[draw.test];
+    const char *path = draw.adjacency ? "indexed-adjacency" : "ordinary";
+    unsigned wrong_pixels = 0;
+    const UINT total = size * (draw.right - draw.left);
+    for (UINT y = 0; y < size; y++)
+      for (UINT x = draw.left; x < draw.right; x++) {
+        const auto &got = reinterpret_cast<const Pixel *>(pixels + row * y)[x];
+        const auto want = c.want(x + 0.5f, y + 0.5f, context);
+        bool wrong = false;
+        for (UINT i = 0; i < 4; i++)
+          wrong |= !(std::fabs(got.v[i] - want.v[i]) <= c.tolerance * std::max(1.f, std::fabs(want.v[i])));
+        if ((!y && x == draw.left) || (wrong && wrong_pixels < 2))
+          printf("%s %s at %u,%u: %g %g %g %g, want %g %g %g %g\n", c.name, path, x, y, got.v[0], got.v[1],
+                 got.v[2], got.v[3], want.v[0], want.v[1], want.v[2], want.v[3]);
+        wrong_pixels += wrong;
+      }
+    printf("%s %s: %u/%u pixels matched\n", c.name, path, total - wrong_pixels, total);
+    failures += wrong_pixels;
+  }
+  const D3D12_RANGE no_write{0, 0};
+  readback->Unmap(0, &no_write);
   if (failures) {
     printf("failed: %u wrong pixels\n", failures);
     return 1;
   }
-  printf("passed: %zu cases, %u scalars in the largest\n", std::size(cases), many);
+  printf("passed: %zu case(s)\n", cases.size());
   return 0;
 }
