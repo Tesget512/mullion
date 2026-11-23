@@ -58,6 +58,9 @@ Wide vs_wide(uint id : SV_VertexID) {
 float4 ps_narrow(float4 pos : SV_Position, float3 before : BEFORE, float2 wide : WIDE) : SV_Target {
   return float4(wide, before.xz);
 }
+float4 ps_bad_semantic(float4 pos : SV_Position, float3 before : BEFORE, float2 wide : MISMATCH) : SV_Target {
+  return float4(wide, before.xz);
+}
 
 struct Pair { float4 pos : SV_Position; float2 a : A; float2 b : B; };
 Pair vs_pair(uint id : SV_VertexID) {
@@ -168,6 +171,8 @@ main(int argc, char **argv) {
   if (budget) {
     cases = {{budget->name, "vs_many", "ps_budget", constant,
               [](float x, float y, const Context &c) { return Pixel{{c.many_sum, x, y, 1}}; }}};
+  } else if (selected && !strcmp(selected, "bad-semantic")) {
+    cases = {{"bad-semantic", "vs_wide", "ps_bad_semantic", 0, nullptr}};
   } else if (selected) {
     auto match = std::find_if(cases.begin(), cases.end(), [&](const Case &c) { return !strcmp(selected, c.name); });
     if (match == cases.end()) {
@@ -202,6 +207,12 @@ main(int argc, char **argv) {
     desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
     desc.SampleDesc.Count = 1;
     const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&c.pso));
+    if (!c.want) {
+      const bool rejected = hr == E_INVALIDARG && !c.pso;
+      printf("%s: %s CreateGraphicsPipelineState hr=0x%08lx; no draw\n", c.name,
+             rejected ? "expected rejection" : "unexpected result", (unsigned long)hr);
+      return rejected ? 0 : 1;
+    }
     if (FAILED(hr)) {
       printf("failed: %s CreateGraphicsPipelineState hr=0x%08lx; no draw\n", c.name, (unsigned long)hr);
       return 1;
