@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 126
+#define AIRCONV_VERSION 130
 
 #ifdef __cplusplus
 #include <string>
@@ -191,6 +191,8 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t VertexValues;
   /* the shader reads SV_InnerCoverage */
   uint32_t InnerCoverage;
+  /* input registers kept scalar: explicit evaluation, per-vertex, centroid or sample interpolation */
+  uint32_t ScalarVaryingInputs;
 };
 
 struct MTL_SHADER_REFLECTION {
@@ -337,6 +339,9 @@ struct SM50_SHADER_VARYING_LAYOUT_DATA {
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   // Each bit names a transported component of the corresponding D3D register.
   uint8_t masks[32];
+  // Nonzero masks group two or more lanes into one vector, in ascending lane order.
+  // The groups in each register are disjoint: float, then integer bits.
+  uint8_t vectors[32][2];
 };
 
 struct SM50_STREAM_OUTPUT_ELEMENT2 {

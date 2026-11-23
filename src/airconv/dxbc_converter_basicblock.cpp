@@ -206,7 +206,7 @@ IREffect store_at_vec4_array_masked(
 
 IREffect init_input_reg(
   uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
-  bool fix_w_component, uint32_t sample_index_at
+  bool fix_w_component, uint32_t sample_index_at, uint32_t packed_lane
 ) {
   // no it doesn't work like this
   // regular input can be masked like .zw
@@ -214,6 +214,8 @@ IREffect init_input_reg(
   // FIXME: it's buggy as hell
   return make_effect_bind([=](context ctx) {
     pvalue arg = ctx.function->getArg(with_fnarg_at);
+    if (~packed_lane)
+      arg = ctx.builder.CreateExtractElement(arg, packed_lane);
     auto const_index =
       llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
     if (arg->getType()->getScalarType()->isIntegerTy()) {

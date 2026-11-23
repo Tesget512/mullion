@@ -352,7 +352,7 @@ IREffect store_at_vec4_array_masked(
 
 IREffect init_input_reg(
   uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
-  bool fix_w_component = false, uint32_t sample_index_at = ~0u
+  bool fix_w_component = false, uint32_t sample_index_at = ~0u, uint32_t packed_lane = ~0u
 );
 
 IREffect init_input_reg_with_interpolation(
@@ -407,10 +407,7 @@ constexpr air::MSLScalerOrVectorType to_msl_type(RegisterComponentType type) {
   return air::msl_float4;
 }
 
-// a varying is one component of a register. Direct3D links stages by register and component, whatever elements each
-// declares there, and interpolates a register one way (D3D11.3 16.4); Metal links by name and exact type, and its limit
-// counts components. so a stage writes whole each register it has varyings in, and the pixel shader takes the
-// components it declares. integers of either sign are the same bits
+// Direct3D links by register and component (D3D11.3 16.4); Metal links by field name and type.
 inline std::string
 varying_name(uint32_t reg, uint32_t component) {
   return "reg" + std::to_string(reg) + "_" + std::to_string(component);
@@ -426,8 +423,47 @@ cull_varying_name(uint32_t index) {
   return SM50_CULL_VARYING + std::to_string(index);
 }
 constexpr air::MSLScalerOrVectorType
-varying_type(RegisterComponentType type) {
+varying_type(RegisterComponentType type, uint32_t width = 1) {
+  // Signedness is a property of the D3D instructions, not of the flat bits in transit.
+  if (width > 1)
+    return air::MSLVector{width, type == RegisterComponentType::Float ? air::MSLScalerType(air::msl_float) : air::msl_uint};
   return type == RegisterComponentType::Float ? air::MSLScalerOrVectorType(air::msl_float) : air::msl_uint;
+}
+
+inline uint32_t
+varying_lanes(const SM50_SHADER_VARYING_LAYOUT_DATA *layout, uint32_t reg, uint32_t lane) {
+  uint32_t bit = 1u << lane;
+  if (layout && reg < std::size(layout->vectors))
+    for (uint32_t group : layout->vectors[reg])
+      if (group & bit)
+        return group;
+  return bit;
+}
+
+template <typename Emit>
+void
+for_each_varying_field(const SM50_SHADER_VARYING_LAYOUT_DATA *layout, uint32_t reg, Emit emit) {
+  uint32_t remaining = layout && reg < std::size(layout->masks) ? layout->masks[reg] : 0xf;
+  while (remaining) {
+    uint32_t lanes = varying_lanes(layout, reg, std::countr_zero(remaining));
+    emit(lanes);
+    remaining &= ~lanes;
+  }
+}
+
+// `read` produces one lane in the carrier's scalar type. Compact the same lanes in the same order on every producer.
+template <typename Read>
+pvalue
+gather_varying(llvm::IRBuilder<> &builder, uint32_t lanes, Read read) {
+  auto first = read(std::countr_zero(lanes));
+  auto width = std::popcount(lanes);
+  if (width == 1)
+    return first;
+  pvalue vector = llvm::UndefValue::get(llvm::FixedVectorType::get(first->getType(), width));
+  vector = builder.CreateInsertElement(vector, first, uint64_t(0));
+  for (uint32_t i = 1; (lanes &= lanes - 1); i++)
+    vector = builder.CreateInsertElement(vector, read(std::countr_zero(lanes)), i);
+  return vector;
 }
 
 struct ScalarInfo {
@@ -646,6 +682,8 @@ public:
   uint32_t ps_has_coverage_input = 0;
   // the pixel shader's input registers it takes flat, and those it interpolates without perspective
   uint32_t ps_flat_input_mask = 0, ps_noperspective_input_mask = 0;
+  uint32_t ps_scalar_varying_inputs = 0;
+  std::array<uint8_t, 32> ps_varying_input_modes{};
   // a pixel shader that runs per pixel or sample at any shading rate (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool ps_fine_shading = false;
   bool ps_primitive_id = false;

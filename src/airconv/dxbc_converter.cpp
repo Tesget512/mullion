@@ -643,6 +643,9 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.disable_depth_output = pso_disable_depth_output || early_tests;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff;
+    SM50_SHADER_VARYING_LAYOUT_DATA *varying_layout = nullptr;
+    args_get_data<SM50_SHADER_VARYING_LAYOUT, SM50_SHADER_VARYING_LAYOUT_DATA>(pArgs, &varying_layout);
+    sig_ctx.varying_layout = varying_layout;
     sig_ctx.barycentric_rows = pso_data && (pso_data->quad_lines || pso_data->conservative);
     sig_ctx.patch_varying = pso_data && pso_data->patch_varying;
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
@@ -2197,6 +2200,9 @@ static int SM50InitializeUncached(
       pRefl->PixelShader.Discards = sm50_shader->shader_info.discards;
       pRefl->PixelShader.VertexValues = sm50_shader->shader_info.vertex_value_reg_mask != 0;
       pRefl->PixelShader.InnerCoverage = sm50_shader->shader_info.use_inner_coverage;
+      pRefl->PixelShader.ScalarVaryingInputs = sm50_shader->ps_scalar_varying_inputs |
+                                              sm50_shader->shader_info.pull_mode_reg_mask |
+                                              sm50_shader->shader_info.vertex_value_reg_mask;
       for (auto &out : sm50_shader->output_signature) {
         if (out.reg() >= std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats))
           continue;

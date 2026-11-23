@@ -164,7 +164,8 @@ constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
 // substitute for validating that those lanes carry the declared semantic.
 static HRESULT
 BuildVertexPixelUserLayout(
-    const D3D12_SHADER_BYTECODE &vs, const D3D12_SHADER_BYTECODE &ps, SM50_SHADER_VARYING_LAYOUT_DATA &layout
+    const D3D12_SHADER_BYTECODE &vs, const D3D12_SHADER_BYTECODE &ps, SM50_SHADER_VARYING_LAYOUT_DATA &layout,
+    bool pack, uint32_t scalar_registers
 ) {
   using namespace microsoft;
   CSignatureParser outputs, inputs;
@@ -177,7 +178,12 @@ BuildVertexPixelUserLayout(
   const auto num_out = outputs.GetParameters(&out), num_in = inputs.GetParameters(&in);
   for (uint32_t i = 0; i < num_in; i++) {
     const auto &input = in[i];
-    if (input.SystemValue != D3D10_SB_NAME_UNDEFINED || input.Register == ~0u)
+    if (input.SystemValue != D3D10_SB_NAME_UNDEFINED) {
+      if (input.Register < std::size(layout.masks))
+        scalar_registers |= 1u << input.Register;
+      continue;
+    }
+    if (input.Register == ~0u)
       continue;
     bool matched = false;
     for (uint32_t j = 0; j < num_out; j++) {
@@ -198,10 +204,31 @@ BuildVertexPixelUserLayout(
     }
     // AlwaysReads is not a may-read mask. Keep declared lanes used by explicit evaluation too.
     layout.masks[input.Register] |= input.Mask;
+    if (!pack)
+      continue;
+    switch (input.ComponentType) {
+    case D3D10_SB_REGISTER_COMPONENT_FLOAT32:
+      layout.vectors[input.Register][0] |= input.Mask;
+      break;
+    case D3D10_SB_REGISTER_COMPONENT_SINT32:
+    case D3D10_SB_REGISTER_COMPONENT_UINT32:
+      layout.vectors[input.Register][1] |= input.Mask;
+      break;
+    default:
+      scalar_registers |= 1u << input.Register;
+      break;
+    }
   }
   for (uint32_t i = 0; i < num_out; i++)
-    if (out[i].SystemValue != D3D10_SB_NAME_UNDEFINED && out[i].Register < std::size(layout.masks))
+    if (out[i].SystemValue != D3D10_SB_NAME_UNDEFINED && out[i].Register < std::size(layout.masks)) {
       layout.masks[out[i].Register] = 0xf;
+      scalar_registers |= 1u << out[i].Register;
+    }
+  // D3D11.3 16.4: the pixel shader interpolates a register one way. Never pack system values or special access modes.
+  for (uint32_t reg = 0; reg < std::size(layout.vectors); reg++)
+    for (auto &group : layout.vectors[reg])
+      if ((scalar_registers >> reg & 1) || std::popcount(group) < 2)
+        group = 0;
 
   return S_OK;
 }
@@ -580,9 +607,11 @@ CompileFunction(
       hash(bool(pixel), conservative, amplified, triangles, slices, flat, noperspective, barycentrics);
       break;
     }
-    case SM50_SHADER_VARYING_LAYOUT:
-      hash(((SM50_SHADER_VARYING_LAYOUT_DATA *)arg)->masks);
+    case SM50_SHADER_VARYING_LAYOUT: {
+      auto &[next, type, masks, vectors] = *(SM50_SHADER_VARYING_LAYOUT_DATA *)arg;
+      hash(masks, vectors);
       break;
+    }
     default:
       ERR("Unknown shader compilation argument: ", arg->type);
       return {};
@@ -1712,10 +1741,20 @@ public:
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     bool mesh = tessellation || geometry_shader || mesh_shader;
     SM50_SHADER_VARYING_LAYOUT_DATA varying_layout{};
-    const bool project_varyings = !mesh && pDesc->PS.pShaderBytecode;
-    varying_layout.type = SM50_SHADER_VARYING_LAYOUT;
-    if (project_varyings && FAILED(hr = BuildVertexPixelUserLayout(pDesc->VS, pDesc->PS, varying_layout)))
-      return hr;
+    auto metal = device_->GetMTLDevice();
+    // The field limit and native vector transport were measured on this device, not on all Mac2 GPUs.
+    const bool project_varyings = !mesh && pixel_shader;
+    const bool pack_varyings = project_varyings && !stream_output && !ref_vs.ClipDistances && !ref_vs.CullDistances &&
+                               !metal.supportsFamily(WMTGPUFamilyApple7) &&
+                               metal.name().getUTF8String() == "AMD Radeon RX 6750 GRE";
+    if (project_varyings) {
+      varying_layout.type = SM50_SHADER_VARYING_LAYOUT;
+      if (FAILED(hr = BuildVertexPixelUserLayout(
+              pDesc->VS, pDesc->PS, varying_layout, pack_varyings, ref_ps.PixelShader.ScalarVaryingInputs)))
+        return hr;
+    }
+    const bool packed = std::any_of(std::begin(varying_layout.vectors), std::end(varying_layout.vectors),
+                                    [](const auto &groups) { return groups[0] || groups[1]; });
     // a vertex shader's triangles at one raster sample, which Metal rasterizes at the pixel's center: the mesh stage
     // passes on the hull of the pixels each touches, and the pixel shader tests none of them (and so discards
     // none, which keeps Metal's hidden surface removal). a pixel shader that reads its inputs at each vertex needs the
@@ -1805,7 +1844,9 @@ public:
       data_ps.unorm_output_reg_mask = 0;
       data_ps.sample_mask = sample_mask;
       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
-      data_ps.next = &common;
+      auto ps_layout = varying_layout;
+      ps_layout.next = &common;
+      data_ps.next = packed ? static_cast<void *>(&ps_layout) : &common;
       data_ps.pipeline_statistics = false;
       data_ps.alpha_to_coverage = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput &&
                                   !(mesh ? mesh_info.alpha_to_coverage_enabled : info.alpha_to_coverage_enabled);
@@ -1841,10 +1882,11 @@ public:
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
       if (!(ps_func = function(shader_ps, pDesc->PS, root_signature(rootsig, &data_ps), ps_name.c_str())))
         return FAIL(E_INVALIDARG);
+      data_ps.next = nullptr;
       pixel_shader_ =
           [this, code = device_->KeepShader(pDesc->PS),
            signature = Com<MTLD3D12RootSignature, false>(static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)),
-           data_ps, common,
+           data_ps, common, varying_layout, packed,
            ps_name](bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare,
                     bool patch) mutable {
             D3D12_SHADER_BYTECODE bytecode{code->data(), code->size()};
@@ -1860,7 +1902,9 @@ public:
             for (unsigned i = 0; i < std::size(data.blend); i++)
               if (!(blends >> i & 1))
                 data.blend[i] = {};
-            data.next = &common;
+            auto layout = varying_layout;
+            layout.next = &common;
+            data.next = packed ? static_cast<void *>(&layout) : &common;
             SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
             auto arguments = RootSignature(rootsig, signature.ptr(), &data);
             auto name =
@@ -1902,8 +1946,10 @@ public:
       in->so = so_data;
       in->stream_output = stream_output;
       in->common = common;
-      if (project_varyings)
+      if (project_varyings) {
         in->varying_layout = varying_layout;
+        in->varying_layout.next = nullptr;
+      }
       in->ps = ps_func;
       in->clip_distance_varyings = clips;
       in->cull_distance_varyings = culls;

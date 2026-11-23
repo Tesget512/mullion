@@ -49,26 +49,26 @@ to_air_interpolation(microsoft::D3D10_SB_INTERPOLATION_MODE mode) {
   }
 }
 
-// an output register's components as varyings, declared once however many elements the register has: `define` takes
-// each component's name and type
+// Declare each output register once even if several signature elements share it.
 static void
 define_varyings(SM50ShaderInternal *sm50_shader, uint32_t reg, RegisterComponentType declared, auto &&define) {
   if (std::exchange(sm50_shader->varying_registers, sm50_shader->varying_registers | 1u << reg) >> reg & 1)
     return;
-  auto types = sm50_shader->register_types(reg, declared);
-  for (unsigned c = 0; c < 4; c++)
-    define(c, varying_name(reg, c), varying_type(types[c]));
+  define(sm50_shader->register_types(reg, declared));
 }
 
 // the same from a stage that sets its vertices as a mesh's
 static void
 define_mesh_varyings(SM50ShaderInternal *sm50_shader, uint32_t reg, RegisterComponentType declared) {
-  define_varyings(sm50_shader, reg, declared, [=](unsigned c, std::string name, air::MSLScalerOrVectorType type) {
-    auto index = sm50_shader->num_mesh_vertex_data++;
-    sm50_shader->func_signature.DefineMeshVertexOutput(OutputMeshData{.user = name, .type = type, .index = index});
-    sm50_shader->mesh_output_handlers.push_back([=](MeshOutputContext &output) -> IREffect {
-      return pop_mesh_output_vertex_data(reg, 1 << c, index, output.vertex_id, type);
-    });
+  define_varyings(sm50_shader, reg, declared, [&](auto types) {
+    for (uint32_t c = 0; c < types.size(); c++) {
+      auto index = sm50_shader->num_mesh_vertex_data++;
+      auto type = varying_type(types[c]);
+      sm50_shader->func_signature.DefineMeshVertexOutput(OutputMeshData{.user = varying_name(reg, c), .type = type, .index = index});
+      sm50_shader->mesh_output_handlers.push_back([=](MeshOutputContext &output) -> IREffect {
+        return pop_mesh_output_vertex_data(reg, 1 << c, index, output.vertex_id, type);
+      });
+    }
   });
 }
 
@@ -82,15 +82,22 @@ void handle_signature_vs(
   auto &signature_handlers = sm50_shader->signature_handlers;
   auto &func_signature = sm50_shader->func_signature;
   auto varyings = [&](uint32_t reg, RegisterComponentType declared) {
-    define_varyings(sm50_shader, reg, declared, [&](unsigned c, std::string name, air::MSLScalerOrVectorType type) {
+    define_varyings(sm50_shader, reg, declared, [&](auto types) {
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        if (auto layout = ctx.varying_layout;
-            layout && reg < std::size(layout->masks) && !(layout->masks[reg] & (1u << c)))
-          return;
-        auto assigned_index = ctx.func_signature.DefineOutput(OutputVertex{.user = name, .type = type});
-        ctx.epilogue >> pop_output_reg(reg, 1 << c, assigned_index);
+        for_each_varying_field(ctx.varying_layout, reg, [&](uint32_t lanes) {
+          auto first = std::countr_zero(lanes);
+          auto width = std::popcount(lanes);
+          auto index = ctx.func_signature.DefineOutput(OutputVertex{
+              .user = varying_name(reg, first), .type = varying_type(types[first], width)
+          });
+          std::array<int, 4> channels{0, 1, 2, 3};
+          if (width == 2 || width == 3)
+            for (int c = 0, used = 0, unused = width; c < 4; c++)
+              channels[lanes & (1u << c) ? used++ : unused++] = c;
+          ctx.epilogue >> pop_output_reg(reg, lanes, index, channels);
+        });
       });
     });
   };
@@ -380,6 +387,16 @@ void handle_signature_ps(
              interpolation == air::Interpolation::centroid_no_perspective ||
              interpolation == air::Interpolation::sample_no_perspective)
       sm50_shader->ps_noperspective_input_mask |= 1u << reg;
+    if (reg < sm50_shader->ps_varying_input_modes.size()) {
+      // Keep a register scalar if its declarations disagree or if its access mode is not a direct value.
+      auto &seen_mode = sm50_shader->ps_varying_input_modes[reg];
+      const uint8_t mode = uint8_t(interpolation) + 1;
+      if ((seen_mode && seen_mode != mode) ||
+          (interpolation != Interpolation::flat && interpolation != Interpolation::center_perspective &&
+           interpolation != Interpolation::center_no_perspective))
+        sm50_shader->ps_scalar_varying_inputs |= 1u << reg;
+      seen_mode = mode;
+    }
     signature_handlers.push_back([=](SignatureContext &ctx) {
       bool centroid = interpolation == air::Interpolation::centroid_perspective ||
                       interpolation == air::Interpolation::centroid_no_perspective;
@@ -387,8 +404,20 @@ void handle_signature_ps(
                        interpolation != air::Interpolation::flat;
       bool vertex_value = sm50_shader->shader_info.vertex_value_reg_mask >> reg & 1;
       for (unsigned c = 0; c < 4; c++) {
-        if (!(mask >> c & 1))
+        uint32_t bit = 1u << c;
+        if (!(mask & bit))
           continue;
+        uint32_t lanes = varying_lanes(ctx.varying_layout, reg, c);
+        if (lanes != bit) {
+          assert(!pull_mode && !vertex_value);
+          // DefineInput deduplicates the field when more than one semantic declares its lanes.
+          auto index = ctx.func_signature.DefineInput(InputFragmentStageIn{
+              .user = varying_name(reg, std::countr_zero(lanes)), .type = varying_type(type, std::popcount(lanes)),
+              .interpolation = interpolation, .pull_mode = false
+          });
+          ctx.prologue << init_input_reg(index, reg, bit, false, ~0u, std::popcount(lanes & (bit - 1)));
+          continue;
+        }
         auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
           .user = varying_name(reg, c), .type = varying_type(type), .interpolation = interpolation, .pull_mode = pull_mode,
           .vertex_value = vertex_value

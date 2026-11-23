@@ -74,6 +74,35 @@ float4 ps_pair(Pair v) : SV_Target {
   return float4(EvaluateAttributeSnapped(v.a, int2(A_OFFSET)), EvaluateAttributeSnapped(v.b, int2(B_OFFSET)));
 }
 
+// Unequal clip-space w distinguishes the two vector interpolation modes.
+struct Packed {
+  float4 pos : SV_Position;
+  float2 perspective : P;
+  noperspective float3 window : W;
+  nointerpolation float f : F;
+  nointerpolation uint u : U;
+  nointerpolation int i : I;
+  nointerpolation float g : G;
+};
+Packed vs_packed(uint id : SV_VertexID) {
+  Packed v;
+  float4 p = corner(id);
+  float2 xy = pixels(p);
+  v.pos = p * (id == 1 ? 2 : id == 2 ? 4 : 1);
+  v.perspective = float2(id == 1 ? 2 : 0, id == 2 ? 4 : 0);
+  v.window = float3(xy, xy.x + 2 * xy.y);
+  v.f = F_VALUE;
+  v.u = U_VALUE;
+  v.i = I_VALUE;
+  v.g = G_VALUE;
+  return v;
+}
+float4 ps_packed(Packed v) : SV_Target {
+  if (v.f != F_VALUE || v.u != U_VALUE || v.i != I_VALUE || v.g != G_VALUE)
+    return float4(-1, -1, -1, -1);
+  return float4(v.perspective, v.window.x + 0.25 * v.window.z, v.window.y);
+}
+
 // a register of clip distances and one of cull distances
 struct Distances { float4 pos : SV_Position; float4 clip : SV_ClipDistance; float2 cull : SV_CullDistance; };
 Distances vs_distances(uint id : SV_VertexID) {
@@ -108,9 +137,10 @@ main(int argc, char **argv) {
   struct Budget {
     const char *name;
     UINT fields, lanes;
+    const char *modifier = "";
   };
   const Budget budgets[] = {
-      {"field-fit", 31, 1}, {"field-over", 32, 1},
+      {"field-fit", 31, 1}, {"field-over", 32, 1}, {"field-centroid-over", 32, 1, "centroid "},
       {"component-fit", 30, 4}, {"component-over", 31, 4},
   };
   const Budget *budget = nullptr;
@@ -125,6 +155,8 @@ main(int argc, char **argv) {
   UINT many_sum = 0;
   for (UINT field = 0; field < field_count; field++) {
     auto name = "a" + std::to_string(field);
+    if (budget)
+      fields += budget->modifier;
     fields += (lanes == 4 ? "float4 " : "float ") + name + " : A" + std::to_string(field) + "; ";
     set += "v." + name + " = " + (lanes == 4 ? "float4(" : "");
     for (UINT lane = 0; lane < lanes; lane++) {
@@ -171,6 +203,14 @@ main(int argc, char **argv) {
   if (budget) {
     cases = {{budget->name, "vs_many", "ps_budget", constant,
               [](float x, float y, const Context &c) { return Pixel{{c.many_sum, x, y, 1}}; }}};
+  } else if (selected && !strcmp(selected, "packed")) {
+    cases = {{"packed", "vs_packed", "ps_packed", interpolated,
+              [](float x, float y, const Context &) {
+                constexpr float extent = 2.f * size;
+                const float u = x / extent, v = y / extent;
+                const float reciprocal_w = 1.f - 0.5f * u - 0.75f * v;
+                return Pixel{{u / reciprocal_w, v / reciprocal_w, x + 0.25f * (x + 2 * y), y}};
+              }}};
   } else if (selected && !strcmp(selected, "bad-semantic")) {
     cases = {{"bad-semantic", "vs_wide", "ps_bad_semantic", 0, nullptr}};
   } else if (selected) {
@@ -223,7 +263,8 @@ main(int argc, char **argv) {
   const uint16_t indices[] = {0, 3, 1, 3, 2, 3};
   ComPtr<ID3D12Resource> index_buffer;
   D3D12_INDEX_BUFFER_VIEW index_view{};
-  if (std::any_of(cases.begin(), cases.end(), [](const Case &c) { return !strcmp(c.name, "narrow"); })) {
+  const auto indexed_pair = [](const Case &c) { return !strcmp(c.name, "narrow") || !strcmp(c.name, "packed"); };
+  if (std::any_of(cases.begin(), cases.end(), indexed_pair)) {
     index_buffer = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(indices), D3D12_RESOURCE_STATE_GENERIC_READ);
     if (!index_buffer) {
       printf("failed: create index buffer\n");
@@ -272,7 +313,7 @@ main(int argc, char **argv) {
   };
   std::vector<Draw> draws;
   for (UINT c = 0; c < cases.size(); c++) {
-    const UINT count = !strcmp(cases[c].name, "narrow") ? 2 : 1;
+    const UINT count = indexed_pair(cases[c]) ? 2 : 1;
     const UINT width = column / count;
     commands->SetPipelineState(cases[c].pso.Get());
     for (UINT i = 0; i < count; i++) {

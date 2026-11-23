@@ -1747,6 +1747,28 @@ own_vertex(
   return own.count < 3 || !corner ? at : corner == 1 ? builder.CreateAdd(at, odd) : builder.CreateSub(at, odd);
 }
 
+struct PassThroughVarying {
+  uint32_t reg, lanes, index;
+  bool integer;
+};
+
+static void
+define_pass_through_varyings(
+    const SM50ShaderInternal &stage, const Signature &element, const SM50_SHADER_VARYING_LAYOUT_DATA *layout,
+    air::FunctionSignatureBuilder &signature, std::vector<PassThroughVarying> &fields
+) {
+  auto reg = element.reg();
+  auto types = stage.register_types(reg, element.componentType());
+  for_each_varying_field(layout, reg, [&](uint32_t lanes) {
+    auto first = std::countr_zero(lanes);
+    uint32_t index = fields.size();
+    fields.push_back({reg, lanes, index, types[first] != RegisterComponentType::Float});
+    signature.DefineMeshVertexOutput(air::OutputMeshData{
+        .user = varying_name(reg, first), .type = varying_type(types[first], std::popcount(lanes)), .index = index
+    });
+  });
+}
+
 // the mesh stage of a pipeline without a geometry shader that still has to assemble primitives: each mesh
 // threadgroup passes a primitive's own vertices on as the vertex shader output them. Metal has no topologies with
 // adjacency, and culls by primitive where Direct3D discards one whose vertices are all behind a cull distance
@@ -1799,10 +1821,7 @@ convert_pass_through_geometry_shader(
   const bool default_viewport = pVertexStage->mesh_layer_without_viewport();
   if (default_viewport)
     func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
-  struct Varying {
-    uint32_t reg, component, index;
-  };
-  std::vector<Varying> varyings;
+  std::vector<PassThroughVarying> varyings;
   uint32_t declared = 0;
   for (auto &element : pVertexStage->output_signature) {
     switch (element.systemValue()) {
@@ -1825,16 +1844,7 @@ convert_pass_through_geometry_shader(
     }
     if (std::exchange(declared, declared | 1u << element.reg()) >> element.reg() & 1)
       continue;
-    auto component_types = pVertexStage->register_types(element.reg(), element.componentType());
-    for (uint32_t c = 0; c < 4; c++) {
-      if (varying_layout && element.reg() < std::size(varying_layout->masks) &&
-          !(varying_layout->masks[element.reg()] & (1u << c)))
-        continue;
-      varyings.push_back({element.reg(), c, (uint32_t)varyings.size()});
-      func_signature.DefineMeshVertexOutput(air::OutputMeshData{
-          .user = varying_name(element.reg(), c), .type = varying_type(component_types[c]), .index = varyings.back().index
-      });
-    }
+    define_pass_through_varyings(*pVertexStage, element, varying_layout, func_signature, varyings);
   }
   // the clip distances, or as varyings after the others
   bool clip_varyings = pso_data->clip_distance_varyings;
@@ -2010,19 +2020,16 @@ convert_pass_through_geometry_shader(
       air.CreateSetMeshPosition(vertex, position);
     }
     for (auto &v : varyings) {
-      bool integer = pVertexStage->register_types(v.reg, RegisterComponentType::Float)[v.component] != RegisterComponentType::Float;
-      bool flat = integer || (pso_data->flat_inputs >> v.reg & 1);
-      // a flat varying is its own corner's, as conservative_point's
-      auto value = component(corner, v.reg, v.component);
-      if (triangle && !flat) {
-        bool screen = pso_data->noperspective_inputs >> v.reg & 1;
-        air.CreateSetMeshVertexData(
-            vertex, builder.getInt32(v.index),
-            blend(screen ? window_linear : over_w, u, [&](uint32_t k) { return component(k, v.reg, v.component); })
-        );
-        continue;
-      }
-      air.CreateSetMeshVertexData(vertex, builder.getInt32(v.index), integer ? value : real(value));
+      bool flat = v.integer || (pso_data->flat_inputs >> v.reg & 1);
+      auto value = gather_varying(builder, v.lanes, [&](uint32_t c) {
+        if (triangle && !flat) {
+          bool screen = pso_data->noperspective_inputs >> v.reg & 1;
+          return blend(screen ? window_linear : over_w, u, [&](uint32_t k) { return component(k, v.reg, c); });
+        }
+        auto bits = component(corner, v.reg, c);
+        return v.integer ? bits : real(bits);
+      });
+      air.CreateSetMeshVertexData(vertex, v.index, value);
     }
     for (auto distance : llvm::enumerate(pVertexStage->clip_distance_scalars)) {
       auto &d = distance.value();
