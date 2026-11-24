@@ -5,7 +5,9 @@
 // the pixel shader evaluates, from vertex to pixel shader into 16-bit targets. the
 // expectations are the same values in C++'s _Float16 and int16_t.
 #include "d3d12_test.hpp"
+#include <algorithm>
 #include <bit>
+#include <cmath>
 
 static const char hlsl[] = R"hlsl(
 cbuffer C : register(b0) { float16_t4 h4; uint16_t u0; int16_t s0; float16_t f0; uint16_t u1; };
@@ -34,6 +36,9 @@ void cs(uint t : SV_GroupIndex) {
   o[b + 6] = firstbitlow(u);
   o[b + 7] = firstbithigh(u);
   o[b + 8] = firstbithigh(i);
+  o[b + 9] = asuint16(min(h, f0)) | (uint)asuint16(max(h, f0)) << 16;
+  o[b + 10] = asuint16(saturate(abs(h))) | (uint)asuint16(floor(h)) << 16;
+  o[b + 11] = asuint16(ceil(h)) | (uint)asuint16(exp2(floor(h))) << 16;
 }
 
 struct V {
@@ -72,7 +77,7 @@ main(int argc, char **argv) {
     printf("skipped: native 16-bit types are shader model 6.2\n");
     return 77;
   }
-  const UINT n = 16, fields = 9, size = 4;
+  const UINT n = 16, fields = 12, size = 4;
   auto compile = [&](const char *entry, const char *profile) {
     return compiler.compile(
         hlsl, entry, profile, {"N=" + std::to_string(n), "FIELDS=" + std::to_string(fields)}, {L"-enable-16bit-types"}
@@ -257,6 +262,11 @@ main(int argc, char **argv) {
     expect("firstbitlow of 16 bits", t, r[6], std::countr_zero(u));
     expect("firstbithigh of 16 bits", t, r[7], 15 - std::countl_zero(u));
     expect("signed firstbithigh of 16 bits", t, r[8], 15 - std::countl_zero(uint16_t(i < 0 ? ~i : i)));
+    expect("half min and max", t, r[9], bits(std::min(h, f0)) | bits(std::max(h, f0)) << 16);
+    expect("half saturate abs and floor", t, r[10],
+           bits((half)std::clamp(std::fabs((float)h), 0.0f, 1.0f)) | bits((half)std::floor((float)h)) << 16);
+    expect("half ceil and exp2 floor", t, r[11],
+           bits((half)std::ceil((float)h)) | bits((half)std::exp2(std::floor((float)h))) << 16);
     expect("adjacent 16-bit store", t, short_at[t], (uint16_t)(t * 3 + u0));
   }
   auto color_row = (uint16_t *)(got + color_at);

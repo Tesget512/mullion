@@ -2010,7 +2010,8 @@ AIRBuilder::CreateFPUnOp(FPUnOp Op, Value *Operand, bool FastVariant) {
   auto OperandType = Operand->getType();
 
   std::string FnName = "air.";
-  if (FastVariant)
+  // Metal AIR provides fast_* math intrinsics only for f32; f16 uses the unprefixed air.<op>.f16 / .v*f16 forms.
+  if (FastVariant && !OperandType->getScalarType()->isHalfTy())
     FnName += "fast_";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType);
@@ -2068,7 +2069,8 @@ AIRBuilder::CreateFPBinOp(FPBinOp Op, Value *LHS, Value *RHS, bool FastVariant) 
   auto OperandType = LHS->getType();
 
   std::string FnName = "air.";
-  if (FastVariant)
+  // Metal AIR provides fast_* math intrinsics only for f32; f16 uses the unprefixed air.<op>.f16 / .v*f16 forms.
+  if (FastVariant && !OperandType->getScalarType()->isHalfTy())
     FnName += "fast_";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType);
