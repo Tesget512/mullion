@@ -1204,7 +1204,10 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
   static int force_per_encoder = -1;
   if (force_per_encoder < 0) {
     const char *env = getenv("MULLION_RESIDENCY_PER_ENCODER");
-    force_per_encoder = (env && strcmp(env, "1") == 0) ? 1 : 0;
+    // Metal's useResources:/useHeaps: contract is per-encoder; AMDRadeonX6000MTLDriver requires
+    // per-encoder declarations for MTLLoadActionLoad + bindless argument-buffer RT chains.
+    // MULLION_RESIDENCY_PER_ENCODER=0 is retained strictly as an opt-out debug knob.
+    force_per_encoder = (env && strcmp(env, "0") == 0) ? 0 : 1;
   }
   MullionResidencySnapshot *snap =
       [state copyMergedSnapshotForCommandBuffer:(uintptr_t)cmdbuf forcePerEncoder:(force_per_encoder == 1)];
