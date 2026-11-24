@@ -189,8 +189,14 @@ PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3
   if (!(Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || InfoOut.sample_count > 1 ||
       ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)))
     Usage |= WMTTextureUsageShaderRead;
-  // and renders its destination, which D3D12 lets be any single-sampled texture of a format that resolves
-  if (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray)
+  // and renders its destination, which D3D12 lets be any single-sampled texture of a format that resolves.
+  // On non-Apple7 GPUs (AMDRadeonX6000MTLDriver), adding MTLTextureUsageRenderTarget to non-RT textures
+  // allocates RDNA2 DCC metadata (+16 KB per 2048x2048 1-BPP texture), excludes placed textures from
+  // useHeaps:, and causes persistent 64-row zero-band sampling corruption on placed textures (e.g. A8_UNORM
+  // font atlases) even when declared via useResources:. ResolveSubresourceRegion handles destinations
+  // without WMTTextureUsageRenderTarget via a temporary RT texture + blit copy.
+  if (Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
+      (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray))
     if (any_bit_set(Device->GetMTLPixelFormatCapability(InfoOut.pixel_format) & FormatCapability::Color))
       Usage |= WMTTextureUsageRenderTarget;
   // and a kernel decodes sampler feedback into any single-sampled 2D texture of the transcode format, whatever its
@@ -402,12 +408,12 @@ public:
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
       // On non-Apple7 GPUs using fallback useHeaps:/useResources:, Metal's useHeap: ignores
-      // textures with RenderTarget/ShaderWrite usage; explicitly register writable/attachment
-      // placed textures while keeping read-only placed textures on useHeaps: only.
+      // textures with RenderTarget/ShaderWrite usage; check actual texture_info.usage rather than
+      // only desc_.Flags so any writable/attachment placed texture (including R8_UINT feedback targets)
+      // is explicitly registered for useResources:, while read-only placed textures stay on useHeaps: only.
       const bool needs_placed_residency =
           placed_on_metal_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
-          (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0;
+          (texture_info.usage & (WMTTextureUsageRenderTarget | WMTTextureUsageShaderWrite)) != 0;
       if (!placed_on_metal_heap || needs_placed_residency) {
         device_->RegisterResidency(storage->current()->texture());
         residency_registered_ = true;

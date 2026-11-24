@@ -4731,37 +4731,101 @@ public:
     D3D12_RECT whole{0, 0, (LONG)src->texture->width(src_view), (LONG)src->texture->height(src_view)},
         rect = pSrcRect ? *pSrcRect : whole;
     auto planes = DepthStencilPlanarFlags(dst->texture->pixelFormat());
+    const bool needs_temp = !planes && !(dst->texture->usage() & WMTTextureUsageRenderTarget);
+    if (needs_temp && (rect.left >= rect.right || rect.top >= rect.bottom))
+      return;
+
+    Rc<Texture> temp;
+    Rc<Texture> target = dst->texture;
+    TextureViewKey target_view = dst_view;
+    UINT target_x = DstX, target_y = DstY;
+    WMTSize copy_size{};
+    if (needs_temp) {
+      copy_size = {uint64_t(rect.right - rect.left), uint64_t(rect.bottom - rect.top), 1};
+      WMTTextureInfo temp_info{};
+      temp_info.type = WMTTextureType2D;
+      temp_info.pixel_format = WMTPixelFormat(ORIGINAL_FORMAT(format.PixelFormat));
+      temp_info.width = copy_size.width;
+      temp_info.height = copy_size.height;
+      temp_info.depth = 1;
+      temp_info.array_length = 1;
+      temp_info.mipmap_level_count = 1;
+      temp_info.sample_count = 1;
+      temp_info.usage = WMTTextureUsage(
+          WMTTextureUsageRenderTarget |
+          (dst->texture->pixelFormat() != temp_info.pixel_format ? WMTTextureUsagePixelFormatView
+                                                                 : WMTTextureUsageUnknown)
+      );
+      temp_info.options = WMTResourceHazardTrackingModeUntracked;
+      Flags<TextureAllocationFlag> temp_flags{};
+      if (!device_->GetMTLDevice().hasUnifiedMemory()) {
+        temp_info.options = WMTResourceOptions(temp_info.options | WMTResourceStorageModePrivate);
+        temp_flags.set(TextureAllocationFlag::CpuInvisible);
+      }
+      temp = new Texture(temp_info, device_->GetMTLDevice());
+      temp->rename(temp->allocate(temp_flags));
+      if (!temp->current()->texture()) {
+        recording_error_ = E_OUTOFMEMORY;
+        return;
+      }
+      allocator_->temp_resolve_targets_.push_back(temp);
+      target = temp;
+      target_view = temp->fullView;
+      target_x = 0;
+      target_y = 0;
+    }
+
     // Metal's own resolve is of a whole attachment into one as large, by averaging colors of the formats it resolves
+    bool hw_resolved = false;
     if (ResolveMode == D3D12_RESOLVE_MODE_AVERAGE && !planes &&
-        any_bit_set(device_->GetMTLPixelFormatCapability(format.PixelFormat) & FormatCapability::Resolve) && !DstX && !DstY &&
-        !memcmp(&rect, &whole, sizeof(rect)) && dst->texture->width(dst_view) == (UINT)whole.right &&
-        dst->texture->height(dst_view) == (UINT)whole.bottom) {
+        any_bit_set(device_->GetMTLPixelFormatCapability(format.PixelFormat) & FormatCapability::Resolve) &&
+        !target_x && !target_y && !memcmp(&rect, &whole, sizeof(rect)) &&
+        target->width(target_view) == (UINT)whole.right && target->height(target_view) == (UINT)whole.bottom) {
       allocator_->InvalidateCurrentPass();
-      auto &source = src->texture->view(src_view), &destination = dst->texture->view(dst_view);
+      auto &source = src->texture->view(src_view), &destination = target->view(target_view);
       // the view the render pass just before drew to is resolved as that pass stores it, as D3D11's are
       // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it
-      if (auto last = allocator_->encoder_last; last->type == EncoderType::Render) {
+      if (auto last = allocator_->encoder_last; last && last->type == EncoderType::Render) {
         for (auto &color : static_cast<RenderEncoderData *>(last)->colors) {
           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
             continue;
           color.store_action = WMTStoreActionStoreAndMultisampleResolve;
           color.resolve_attachment = destination;
-          return;
+          hw_resolved = true;
+          break;
         }
       }
-      auto resolve = allocator_->AllocatePass<ResolveEncoderData>();
-      resolve->type = EncoderType::Resolve;
-      resolve->src = source;
-      resolve->dst = destination;
-      allocator_->InvalidateCurrentPass();
-      return;
+      if (!hw_resolved) {
+        auto resolve = allocator_->AllocatePass<ResolveEncoderData>();
+        resolve->type = EncoderType::Resolve;
+        resolve->src = source;
+        resolve->dst = destination;
+        allocator_->InvalidateCurrentPass();
+        hw_resolved = true;
+      }
     }
-    allocator_->clear_rtv_.begin(dst->texture, dst_view, 0, planes == 3 ? 1 << plane[0] : planes, true);
-    allocator_->clear_rtv_.resolve(
-        DstX, DstY, rect.right - rect.left, rect.bottom - rect.top, src->texture, src_view, rect.left, rect.top, ResolveMode
-    );
-    allocator_->clear_rtv_.end();
+    if (!hw_resolved) {
+      allocator_->clear_rtv_.begin(target, target_view, 0, planes == 3 ? 1 << plane[0] : planes, true);
+      allocator_->clear_rtv_.resolve(
+          target_x, target_y, rect.right - rect.left, rect.bottom - rect.top, src->texture, src_view, rect.left,
+          rect.top, ResolveMode
+      );
+      allocator_->clear_rtv_.end();
+    }
+    if (needs_temp) {
+      MTL_DXGI_FORMAT_DESC dst_format;
+      if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), dst->GetDesc().Format, dst_format, plane[0]))) {
+        recording_error_ = E_INVALIDARG;
+        return;
+      }
+      if (!PreBlit())
+        return;
+      CopyTexels(
+          temp.ptr(), format, 0, 0, {0, 0, 0}, copy_size, dst->texture.ptr(), dst_format, level[0], slice[0],
+          {DstX, DstY, 0}, GetResourceExtent(dst->GetDesc(), level[0])
+      );
+    }
   }
 
   void STDMETHODCALLTYPE
