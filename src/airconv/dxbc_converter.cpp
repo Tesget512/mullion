@@ -2203,6 +2203,7 @@ static int SM50InitializeUncached(
       pRefl->PixelShader.ScalarVaryingInputs = sm50_shader->ps_scalar_varying_inputs |
                                               sm50_shader->shader_info.pull_mode_reg_mask |
                                               sm50_shader->shader_info.vertex_value_reg_mask;
+      pRefl->PixelShader.CentroidVaryingInputs = sm50_shader->ps_centroid_varying_inputs;
       for (auto &out : sm50_shader->output_signature) {
         if (out.reg() >= std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats))
           continue;

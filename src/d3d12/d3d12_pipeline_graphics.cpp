@@ -165,7 +165,8 @@ constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
 static HRESULT
 BuildVertexPixelUserLayout(
     const D3D12_SHADER_BYTECODE &vs, const D3D12_SHADER_BYTECODE &ps, SM50_SHADER_VARYING_LAYOUT_DATA &layout,
-    bool pack, uint32_t scalar_registers
+    bool pack, uint32_t scalar_registers, uint32_t clip_distances, uint32_t clip_varyings, uint32_t cull_varyings,
+    bool &may_exceed_budget
 ) {
   using namespace microsoft;
   CSignatureParser outputs, inputs;
@@ -179,8 +180,12 @@ BuildVertexPixelUserLayout(
   for (uint32_t i = 0; i < num_in; i++) {
     const auto &input = in[i];
     if (input.SystemValue != D3D10_SB_NAME_UNDEFINED) {
-      if (input.Register < std::size(layout.masks))
+      if (input.Register < std::size(layout.masks)) {
         scalar_registers |= 1u << input.Register;
+        if (input.SystemValue == D3D10_SB_NAME_CLIP_DISTANCE ||
+            input.SystemValue == D3D10_SB_NAME_CULL_DISTANCE)
+          layout.masks[input.Register] |= input.Mask;
+      }
       continue;
     }
     if (input.Register == ~0u)
@@ -219,17 +224,65 @@ BuildVertexPixelUserLayout(
       break;
     }
   }
-  for (uint32_t i = 0; i < num_out; i++)
-    if (out[i].SystemValue != D3D10_SB_NAME_UNDEFINED && out[i].Register < std::size(layout.masks)) {
-      layout.masks[out[i].Register] = 0xf;
+  uint32_t fields = 0, components = 0;
+  bool counted_position = false, counted_rt_index = false, counted_vp_index = false;
+  for (uint32_t i = 0; i < num_out; i++) {
+    if (out[i].SystemValue == D3D10_SB_NAME_UNDEFINED)
+      continue;
+    if (out[i].Register < std::size(layout.masks)) {
       scalar_registers |= 1u << out[i].Register;
+      if (out[i].SystemValue == D3D12_SB_NAME_SHADINGRATE)
+        layout.masks[out[i].Register] = 0xf;
     }
+    switch (out[i].SystemValue) {
+    case D3D10_SB_NAME_POSITION:
+      if (!std::exchange(counted_position, true)) {
+        ++fields;
+        components += 4;
+      }
+      break;
+    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
+      if (!std::exchange(counted_rt_index, true)) {
+        ++fields;
+        ++components;
+      }
+      break;
+    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
+      if (!std::exchange(counted_vp_index, true)) {
+        ++fields;
+        ++components;
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  if (clip_varyings) {
+    fields += clip_varyings;
+    components += clip_varyings;
+  } else if (clip_distances) {
+    ++fields;
+    components += clip_distances;
+  }
+  if (cull_varyings) {
+    fields += cull_varyings;
+    components += cull_varyings;
+  }
   // D3D11.3 16.4: the pixel shader interpolates a register one way. Never pack system values or special access modes.
-  for (uint32_t reg = 0; reg < std::size(layout.vectors); reg++)
-    for (auto &group : layout.vectors[reg])
-      if ((scalar_registers >> reg & 1) || std::popcount(group) < 2)
+  for (uint32_t reg = 0; reg < std::size(layout.vectors); reg++) {
+    const uint32_t reg_components = std::popcount(layout.masks[reg]);
+    components += reg_components;
+    fields += reg_components;
+    for (auto &group : layout.vectors[reg]) {
+      const uint32_t width = std::popcount(group);
+      if ((scalar_registers >> reg & 1) || width < 2)
         group = 0;
-
+      else
+        fields -= width - 1;
+    }
+  }
+  // Estimate selects synchronous Metal linking on non-Apple7 GPUs; Metal decides final validity.
+  may_exceed_budget = pack && (fields > 32 || components > 124);
   return S_OK;
 }
 
@@ -1740,21 +1793,7 @@ public:
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     bool mesh = tessellation || geometry_shader || mesh_shader;
-    SM50_SHADER_VARYING_LAYOUT_DATA varying_layout{};
-    auto metal = device_->GetMTLDevice();
-    // The field limit and native vector transport were measured on this device, not on all Mac2 GPUs.
     const bool project_varyings = !mesh && pixel_shader;
-    const bool pack_varyings = project_varyings && !stream_output && !ref_vs.ClipDistances && !ref_vs.CullDistances &&
-                               !metal.supportsFamily(WMTGPUFamilyApple7) &&
-                               metal.name().getUTF8String() == "AMD Radeon RX 6750 GRE";
-    if (project_varyings) {
-      varying_layout.type = SM50_SHADER_VARYING_LAYOUT;
-      if (FAILED(hr = BuildVertexPixelUserLayout(
-              pDesc->VS, pDesc->PS, varying_layout, pack_varyings, ref_ps.PixelShader.ScalarVaryingInputs)))
-        return hr;
-    }
-    const bool packed = std::any_of(std::begin(varying_layout.vectors), std::end(varying_layout.vectors),
-                                    [](const auto &groups) { return groups[0] || groups[1]; });
     // a vertex shader's triangles at one raster sample, which Metal rasterizes at the pixel's center: the mesh stage
     // passes on the hull of the pixels each touches, and the pixel shader tests none of them (and so discards
     // none, which keeps Metal's hidden surface removal). a pixel shader that reads its inputs at each vertex needs the
@@ -1832,6 +1871,22 @@ public:
         kept |= (sample_mask >> 2 * i & 3 ? 1u : 0u) << i;
       sample_mask = kept;
     }
+    SM50_SHADER_VARYING_LAYOUT_DATA varying_layout{};
+    auto metal = device_->GetMTLDevice();
+    // Non-Apple7 (Mac2) Metal GPUs enforce 32 stage-in attributes / 124 components; pack compatible user lanes into vectors.
+    const bool pack_varyings = project_varyings && !stream_output && !metal.supportsFamily(WMTGPUFamilyApple7);
+    bool may_exceed_varying_budget = false;
+    if (project_varyings) {
+      varying_layout.type = SM50_SHADER_VARYING_LAYOUT;
+      const uint32_t scalar_registers =
+          ref_ps.PixelShader.ScalarVaryingInputs | (sample_mask != ~0u ? ref_ps.PixelShader.CentroidVaryingInputs : 0u);
+      if (FAILED(hr = BuildVertexPixelUserLayout(
+              pDesc->VS, pDesc->PS, varying_layout, pack_varyings, scalar_registers, ref_vs.ClipDistances, clips, culls,
+              may_exceed_varying_budget)))
+        return hr;
+    }
+    const bool packed = std::any_of(std::begin(varying_layout.vectors), std::end(varying_layout.vectors),
+                                    [](const auto &groups) { return groups[0] || groups[1]; });
     if (pDesc->PS.pShaderBytecode) {
       auto sha1 = ShaderDigest(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
 
@@ -2091,7 +2146,8 @@ public:
         return FAIL(E_INVALIDARG);
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
-      if (DeferredPipeline::Enabled()) {
+      // If the interface might exceed Metal's stage-in budget, link synchronously so CreateGraphicsPipelineState reports failure.
+      if (!may_exceed_varying_budget && DeferredPipeline::Enabled()) {
         // Metal's compile of it on a compile thread (DeferredPipeline); a failure there leaves `pso` null, and the
         // draws of it are dropped as those of a pipeline that could not be made. the functions go with it, and not the
         // application's bytecode, which it may free once the pipeline is created

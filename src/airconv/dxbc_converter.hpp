@@ -683,6 +683,7 @@ public:
   // the pixel shader's input registers it takes flat, and those it interpolates without perspective
   uint32_t ps_flat_input_mask = 0, ps_noperspective_input_mask = 0;
   uint32_t ps_scalar_varying_inputs = 0;
+  uint32_t ps_centroid_varying_inputs = 0;
   std::array<uint8_t, 32> ps_varying_input_modes{};
   // a pixel shader that runs per pixel or sample at any shading rate (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool ps_fine_shading = false;

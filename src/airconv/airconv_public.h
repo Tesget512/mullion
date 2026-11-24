@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 130
+#define AIRCONV_VERSION 131
 
 #ifdef __cplusplus
 #include <string>
@@ -191,8 +191,10 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t VertexValues;
   /* the shader reads SV_InnerCoverage */
   uint32_t InnerCoverage;
-  /* input registers kept scalar: explicit evaluation, per-vertex, centroid or sample interpolation */
+  /* input registers kept scalar: disagreeing modes, explicit evaluation, or per-vertex access */
   uint32_t ScalarVaryingInputs;
+  /* input registers using centroid interpolation (kept scalar when sample mask pulls centroids) */
+  uint32_t CentroidVaryingInputs;
 };
 
 struct MTL_SHADER_REFLECTION {

@@ -388,13 +388,14 @@ void handle_signature_ps(
              interpolation == air::Interpolation::sample_no_perspective)
       sm50_shader->ps_noperspective_input_mask |= 1u << reg;
     if (reg < sm50_shader->ps_varying_input_modes.size()) {
-      // Keep a register scalar if its declarations disagree or if its access mode is not a direct value.
+      // Keep a register scalar if declarations disagree; centroid registers stay scalar only when sample mask pulls them.
       auto &seen_mode = sm50_shader->ps_varying_input_modes[reg];
       const uint8_t mode = uint8_t(interpolation) + 1;
-      if ((seen_mode && seen_mode != mode) ||
-          (interpolation != Interpolation::flat && interpolation != Interpolation::center_perspective &&
-           interpolation != Interpolation::center_no_perspective))
+      if (seen_mode && seen_mode != mode)
         sm50_shader->ps_scalar_varying_inputs |= 1u << reg;
+      if (interpolation == Interpolation::centroid_perspective ||
+          interpolation == Interpolation::centroid_no_perspective)
+        sm50_shader->ps_centroid_varying_inputs |= 1u << reg;
       seen_mode = mode;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {

@@ -113,6 +113,68 @@ Distances vs_distances(uint id : SV_VertexID) {
   return v;
 }
 float4 ps_distances(Distances v) : SV_Target { return float4(v.clip.xw, v.cull); }
+
+struct CentroidPacked {
+  float4 pos : SV_Position;
+  centroid float4 c0 : C0; centroid float4 c1 : C1; centroid float4 c2 : C2; centroid float4 c3 : C3; centroid float4 c4 : C4;
+  sample float4 s0 : S0; sample float4 s1 : S1; sample float4 s2 : S2; sample float4 s3 : S3; sample float4 s4 : S4;
+};
+CentroidPacked vs_centroid_packed(uint id : SV_VertexID) {
+  CentroidPacked v;
+  v.pos = corner(id);
+  v.c0 = float4(1, 2, 3, 4);     v.c1 = float4(5, 6, 7, 8);
+  v.c2 = float4(9, 10, 11, 12);  v.c3 = float4(13, 14, 15, 16);
+  v.c4 = float4(17, 18, 19, 20);
+  v.s0 = float4(21, 22, 23, 24); v.s1 = float4(25, 26, 27, 28);
+  v.s2 = float4(29, 30, 31, 32); v.s3 = float4(33, 34, 35, 36);
+  v.s4 = float4(37, 38, 39, 40);
+  return v;
+}
+float4 ps_centroid_packed(CentroidPacked v) : SV_Target {
+  return v.c0 * 1 + v.c1 * 2 + v.c2 * 3 + v.c3 * 4 + v.c4 * 5 +
+         v.s0 * 6 + v.s1 * 7 + v.s2 * 8 + v.s3 * 9 + v.s4 * 10;
+}
+
+struct ClipPacked {
+  float4 pos : SV_Position;
+  float4 u0 : U0; float4 u1 : U1; float4 u2 : U2; float4 u3 : U3; float4 u4 : U4;
+  float4 u5 : U5; float4 u6 : U6; float4 u7 : U7; float4 u8 : U8; float4 u9 : U9;
+  float4 clip : SV_ClipDistance;
+};
+ClipPacked vs_clip_packed(uint id : SV_VertexID) {
+  ClipPacked v;
+  v.pos = corner(id);
+  v.clip = float4(3, 4, 7, 8);
+  v.u0 = float4(1, 2, 3, 4);     v.u1 = float4(5, 6, 7, 8);
+  v.u2 = float4(9, 10, 11, 12);  v.u3 = float4(13, 14, 15, 16);
+  v.u4 = float4(17, 18, 19, 20); v.u5 = float4(21, 22, 23, 24);
+  v.u6 = float4(25, 26, 27, 28); v.u7 = float4(29, 30, 31, 32);
+  v.u8 = float4(33, 34, 35, 36); v.u9 = float4(37, 38, 39, 40);
+  return v;
+}
+float4 ps_clip_packed(
+  float4 pos : SV_Position,
+  float4 u0 : U0, float4 u1 : U1, float4 u2 : U2, float4 u3 : U3, float4 u4 : U4,
+  float4 u5 : U5, float4 u6 : U6, float4 u7 : U7, float4 u8 : U8, float4 u9 : U9
+) : SV_Target {
+  return u0 * 1 + u1 * 2 + u2 * 3 + u3 * 4 + u4 * 5 +
+         u5 * 6 + u6 * 7 + u7 * 8 + u8 * 9 + u9 * 10;
+}
+
+struct CentroidMask {
+  float4 pos : SV_Position;
+  centroid float4 c0 : C0; centroid float4 c1 : C1; centroid float4 c2 : C2; centroid float4 c3 : C3;
+};
+CentroidMask vs_centroid_mask(uint id : SV_VertexID) {
+  CentroidMask v;
+  v.pos = corner(id);
+  v.c0 = float4(1, 2, 3, 4);    v.c1 = float4(5, 6, 7, 8);
+  v.c2 = float4(9, 10, 11, 12); v.c3 = float4(13, 14, 15, 16);
+  return v;
+}
+float4 ps_centroid_mask(CentroidMask v) : SV_Target {
+  return v.c0 * 1 + v.c1 * 2 + v.c2 * 3 + v.c3 * 4;
+}
 )hlsl";
 
 struct Pixel {
@@ -134,6 +196,12 @@ main(int argc, char **argv) {
   // The largest signatures have 31 user registers and one position register.
   const UINT size = 20, many = 124, column = 4;
   const char *selected = argc > 2 ? argv[2] : nullptr;
+  // Backend-specific acceptance mode; these are valid D3D signatures on other devices.
+  const bool expect_budget_rejection = argc == 4 && !strcmp(argv[3], "expect-metal-budget-rejection");
+  if (argc > 3 && (!expect_budget_rejection || (strcmp(selected, "component-over") && strcmp(selected, "many")))) {
+    printf("invalid varying expectation\n");
+    return 2;
+  }
   struct Budget {
     const char *name;
     UINT fields, lanes;
@@ -188,6 +256,7 @@ main(int argc, char **argv) {
     float tolerance;
     Pixel (*want)(float x, float y, const Context &c);
     ComPtr<ID3D12PipelineState> pso;
+    UINT sample_mask = ~0u;
   };
   std::vector<Case> cases = {
       {"many", "vs_many", "ps_many", constant, [](float, float, const Context &c) { return Pixel{{c.many_sum, 0, 0, 0}}; }},
@@ -211,6 +280,15 @@ main(int argc, char **argv) {
                 const float reciprocal_w = 1.f - 0.5f * u - 0.75f * v;
                 return Pixel{{u / reciprocal_w, v / reciprocal_w, x + 0.25f * (x + 2 * y), y}};
               }}};
+  } else if (selected && !strcmp(selected, "centroid-packed")) {
+    cases = {{"centroid-packed", "vs_centroid_packed", "ps_centroid_packed", constant,
+              [](float, float, const Context &) { return Pixel{{1375, 1430, 1485, 1540}}; }}};
+  } else if (selected && !strcmp(selected, "clip-packed")) {
+    cases = {{"clip-packed", "vs_clip_packed", "ps_clip_packed", constant,
+              [](float, float, const Context &) { return Pixel{{1375, 1430, 1485, 1540}}; }}};
+  } else if (selected && !strcmp(selected, "centroid-sample-mask")) {
+    cases = {{"centroid-sample-mask", "vs_centroid_mask", "ps_centroid_mask", constant,
+              [](float, float, const Context &) { return Pixel{{90, 100, 110, 120}}; }, {}, 0x1u}};
   } else if (selected && !strcmp(selected, "bad-semantic")) {
     cases = {{"bad-semantic", "vs_wide", "ps_bad_semantic", 0, nullptr}};
   } else if (selected) {
@@ -239,7 +317,7 @@ main(int argc, char **argv) {
     desc.VS = bytecode(vs);
     desc.PS = bytecode(ps);
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    desc.SampleMask = ~0u;
+    desc.SampleMask = c.sample_mask;
     desc.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
     desc.RasterizerState.DepthClipEnable = TRUE;
     desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -247,10 +325,11 @@ main(int argc, char **argv) {
     desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
     desc.SampleDesc.Count = 1;
     const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&c.pso));
-    if (!c.want) {
-      const bool rejected = hr == E_INVALIDARG && !c.pso;
-      printf("%s: %s CreateGraphicsPipelineState hr=0x%08lx; no draw\n", c.name,
-             rejected ? "expected rejection" : "unexpected result", (unsigned long)hr);
+    if (!c.want || expect_budget_rejection) {
+      const HRESULT expected = expect_budget_rejection ? E_FAIL : E_INVALIDARG;
+      const bool rejected = hr == expected && !c.pso;
+      printf("%s: %s CreateGraphicsPipelineState hr=0x%08lx; no draw; PSO %s\n", c.name,
+             rejected ? "expected rejection" : "unexpected result", (unsigned long)hr, c.pso ? "non-null" : "null");
       return rejected ? 0 : 1;
     }
     if (FAILED(hr)) {
