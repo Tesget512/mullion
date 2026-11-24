@@ -285,6 +285,7 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   // the heap a placed texture is on, which it keeps: the heap's residency is the texture's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
+  bool residency_registered_ = false;
 
 public:
   MTLD3D12Texture(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
@@ -400,8 +401,17 @@ public:
                                              : storage->allocate(flags));
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
-      if (!placed_on_metal_heap)
+      // On non-Apple7 GPUs using fallback useHeaps:/useResources:, Metal's useHeap: ignores
+      // textures with RenderTarget/ShaderWrite usage; explicitly register writable/attachment
+      // placed textures while keeping read-only placed textures on useHeaps: only.
+      const bool needs_placed_residency =
+          placed_on_metal_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
+          (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0;
+      if (!placed_on_metal_heap || needs_placed_residency) {
         device_->RegisterResidency(storage->current()->texture());
+        residency_registered_ = true;
+      }
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
       if (plane)
@@ -415,9 +425,12 @@ public:
   };
 
   ~MTLD3D12Texture() {
-    EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture)] {
+    EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture),
+                                   registered = residency_registered_] {
+      if (!registered)
+        return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
-        if (storage->current() && !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+        if (storage->current())
           device->UnregisterResidency(storage->current()->texture());
     });
   }

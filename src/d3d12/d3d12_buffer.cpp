@@ -39,6 +39,7 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
+  bool residency_registered_ = false;
 
 public:
   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
@@ -120,6 +121,13 @@ public:
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
     device_->RegisterResidencyAndVA(buffer->current());
+    const bool allocated_on_heap = buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap);
+    const bool needs_placed_uav_residency =
+        allocated_on_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
+        (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    if (needs_placed_uav_residency)
+      device_->RegisterResidency(buffer->current()->buffer());
+    residency_registered_ = !allocated_on_heap || needs_placed_uav_residency;
 
     return S_OK;
   };
@@ -130,8 +138,9 @@ public:
     if (!buffer || !buffer->current()->buffer())
       return;
     device_->UnregisterVA(buffer->current());
-    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer)] {
-      if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer),
+                                   registered = residency_registered_] {
+      if (registered)
         device->UnregisterResidency(buffer->current()->buffer());
     });
   }
