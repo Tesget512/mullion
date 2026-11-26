@@ -35,6 +35,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -48,6 +49,7 @@ namespace mullion {
 
 constexpr auto kCommandQueueSize = 32u;
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
+const std::string dump_trigger = env::getEnvVar("MULLION_D3D12_DUMP_TRIGGER");
 
 // a pass whose every dispatch waits for the one before (a UAV barrier between each two) runs serially, where Metal
 // orders the dispatches itself and a barrier costs nothing: a concurrent encoder's barriers take longer than that.
@@ -2799,22 +2801,32 @@ public:
     );
   }
 
-  void
+  bool
   DumpFrame(ID3D12Resource *backbuffer, InflightCommandBuffer &inflight, uint64_t id, uint64_t number) {
-    static const auto range = [] {
-      std::array<uint64_t, 2> range{};
-      auto begin = dump_frames.data(), end = begin + dump_frames.size();
-      auto first = std::from_chars(begin, end, range[0]);
-      if (first.ec == std::errc() && first.ptr != end && *first.ptr == ':') {
-        auto count = std::from_chars(first.ptr + 1, end, range[1]);
-        if (count.ec == std::errc() && count.ptr == end)
-          return range;
-      }
-      ERR("D3D12 frame range invalid: expected first:count");
-      return std::array<uint64_t, 2>{};
-    }();
-    if (number < range[0] || number - range[0] >= range[1])
-      return;
+    bool triggered = false;
+    if (!dump_trigger.empty()) {
+      static const auto trigger_path = str::topath(dump_trigger.c_str());
+      std::error_code ec;
+      triggered = std::filesystem::remove(trigger_path, ec);
+    }
+    if (!triggered) {
+      if (dump_frames.empty())
+        return false;
+      static const auto range = [] {
+        std::array<uint64_t, 2> range{};
+        auto begin = dump_frames.data(), end = begin + dump_frames.size();
+        auto first = std::from_chars(begin, end, range[0]);
+        if (first.ec == std::errc() && first.ptr != end && *first.ptr == ':') {
+          auto count = std::from_chars(first.ptr + 1, end, range[1]);
+          if (count.ec == std::errc() && count.ptr == end)
+            return range;
+        }
+        ERR("D3D12 frame range invalid: expected first:count");
+        return std::array<uint64_t, 2>{};
+      }();
+      if (number < range[0] || number - range[0] >= range[1])
+        return false;
+    }
     static const auto directory = [] {
       auto path = env::getEnvVar("MULLION_LOG_PATH");
       if (path.empty() || path == "none") {
@@ -2824,7 +2836,7 @@ public:
       return path + (path.back() == '/' ? "" : "/");
     }();
     if (directory.empty())
-      return;
+      return false;
     D3D12_RESOURCE_DESC desc;
     backbuffer->GetDesc(&desc);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
@@ -2839,7 +2851,7 @@ public:
     WMT::Reference<WMT::Buffer> buffer = device_->GetMTLDevice().newBuffer(info);
     if (!buffer) {
       ERR("D3D12 frame failed: ", path, ": readback allocation failed");
-      return;
+      return false;
     }
     auto resource = static_cast<MTLD3D12Resource *>(backbuffer);
     auto &view = resource->texture->view(resource->texture->fullView);
@@ -2876,6 +2888,7 @@ public:
       else
         Logger::info(str::format("D3D12 frame written: ", path));
     };
+    return true;
   }
 
   HRESULT
@@ -2954,10 +2967,8 @@ public:
       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
     else
       cmdbuf.presentDrawable(drawable);
-    if (!dump_frames.empty()) {
-      DumpFrame(backbuffer, *scope.inflight, id, number);
+    if ((!dump_frames.empty() || !dump_trigger.empty()) && DumpFrame(backbuffer, *scope.inflight, id, number))
       scope.inflight->settles = true;
-    }
     scope.inflight->semaphore = hLantecyWaitable;
     scope.inflight->presents = true;
     // the work after this present is frame number + 1
