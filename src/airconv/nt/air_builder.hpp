@@ -115,6 +115,8 @@ public:
   bool noAtomicMinMax64 = false;
   bool noCustomBorder = false;
   bool noMinMaxFilter = false;
+  // simd_is_helper_thread() answers true for every pixel lane (AMDRadeonX6000MTLDriver): no lane is told apart as a helper
+  bool noHelperQuery = false;
 };
 
 struct TextureOperationInfo {
@@ -332,6 +334,7 @@ public:
   Value *RasterScale = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
   bool HasAtomicMinMax64() const { return !options.noAtomicMinMax64; }
+  bool HasHelperQuery() const { return !options.noHelperQuery; }
 
   /* Pull-based Interpolation */
 

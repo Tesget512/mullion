@@ -180,14 +180,16 @@ CoarseShading::Enter(Function *function, IRBuilder<> &ir, llvm::air::AIRBuilder 
   // the lanes of the coarse pixel, and its leader: the first that is live (not a helper, nor a pixel the tests before
   // the shader dropped), whose writes Metal keeps
   auto &context = ir.getContext();
-  auto helper = ir.CreateCall(function->getParent()->getOrInsertFunction(
-      "air.simd_is_helper_thread", FunctionType::get(ir.getInt1Ty(), false),
-      AttributeList::get(
-          context, {{~0U, Attribute::get(context, Attribute::Convergent)},
-                    {~0U, Attribute::get(context, Attribute::NoUnwind)},
-                    {~0U, Attribute::get(context, Attribute::WillReturn)}}
-      )
-  ));
+  Value *helper = air.HasHelperQuery()
+                      ? (Value *)ir.CreateCall(function->getParent()->getOrInsertFunction(
+                            "air.simd_is_helper_thread", FunctionType::get(ir.getInt1Ty(), false),
+                            AttributeList::get(
+                                context, {{~0U, Attribute::get(context, Attribute::Convergent)},
+                                          {~0U, Attribute::get(context, Attribute::NoUnwind)},
+                                          {~0U, Attribute::get(context, Attribute::WillReturn)}}
+                            )
+                        ))
+                      : (Value *)ir.getFalse();
   // a pixel the tests before the shader dropped is not live either: a coarse pixel they dropped whole has no leader
   auto live = ir.CreateAnd(ir.CreateNot(helper), ir.CreateNot(ir.CreateLoad(ir.getInt1Ty(), pixel_discarded_)));
   Value *members[4];

@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 132
+#define AIRCONV_VERSION 133
 
 #ifdef __cplusplus
 #include <string>
@@ -595,6 +595,9 @@ enum SM50_SHADER_FLAG {
   /* no sampler reduces where Metal cannot (SM50_SAMPLER_REDUCTION): samples leave out the minimum and maximum filters'
      emulation */
   SM50_SHADER_FLAG_NO_MINMAX_FILTER = 1 << 9,
+  /* simd_is_helper_thread() is true for every pixel lane (non-Apple GPUs, seen on AMDRadeonX6000MTLDriver): pixel shaders
+     take no lane for a helper, as helper lanes are not in SIMD-group operations there */
+  SM50_SHADER_FLAG_NO_HELPER_QUERY = 1 << 10,
 };
 
 struct SM50_SHADER_COMMON_DATA {

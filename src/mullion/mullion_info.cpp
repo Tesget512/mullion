@@ -80,7 +80,7 @@ GPUShaderFlags(WMT::Device device) {
     auto flags = std::strtoul(given.c_str(), &end, 0);
     constexpr auto known = SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO | SM50_SHADER_FLAG_DEFUSE_FMA |
                            SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64 | SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES |
-                           SM50_SHADER_FLAG_COHERENT_GROUP_SYNC;
+                           SM50_SHADER_FLAG_COHERENT_GROUP_SYNC | SM50_SHADER_FLAG_NO_HELPER_QUERY;
     if (end != given.c_str() && !*end && errno != ERANGE &&
         !(flags & ~static_cast<unsigned long>(known)) && given.find('-') == std::string::npos)
       return SM50_SHADER_FLAG(flags | SwitchedShaderFlags());
@@ -89,6 +89,10 @@ GPUShaderFlags(WMT::Device device) {
   uint32_t flags = 0;
   if (!device.supportsFamily(WMTGPUFamilyApple8))
     flags |= SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64;
+  // On the tested RX 6750 GRE driver, the fragment helper query also reports covered pixels as helpers.
+  // Use Metal's device name so DXGI adapter ID overrides cannot select this workaround.
+  if (!device.supportsFamily(WMTGPUFamilyApple7) && device.name().getUTF8String() == "AMD Radeon RX 6750 GRE")
+    flags |= SM50_SHADER_FLAG_NO_HELPER_QUERY;
   // a NaN texture coordinate is 0 once it is snapped to fixed point (D3D11.3 3.2.4.1), so a sample reads the first
   // texel of that axis; what Metal's sampler reads for a NaN is not defined. MULLION_SHADER_FLAGS without the flag,
   // or d3d11.sampleNaNToZero = False, leaves coordinates as they are

@@ -2316,11 +2316,16 @@ convert_dxil(
   auto lanes_where = [&](Value *condition) {
     return simd("simd_ballot", ir.getInt64Ty(), {condition}, ir.getInt64Ty(), Signedness::DontCare);
   };
+  // a helper lane is not in every GPU's SIMD-group operations: not every pixel's query knows which lane is a helper
+  // (SM50_SHADER_FLAG_NO_HELPER_QUERY)
+  auto helper_thread = [&]() -> Value * {
+    return air.HasHelperQuery() ? simd("simd_is_helper_thread", ir.getInt1Ty(), {}) : (Value *)ir.getFalse();
+  };
   // "The bits corresponding to inactive or helper lanes will be zero" (DXC Wave Intrinsics); not every GPU's ballot
   // leaves helpers out
   auto ballot = [&](Value *condition) {
     if (ctx.shader_type == D3D10_SB_PIXEL_SHADER)
-      condition = ir.CreateAnd(condition, ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {})));
+      condition = ir.CreateAnd(condition, ir.CreateNot(helper_thread()));
     return lanes_where(condition);
   };
   auto i16 = [&](Value *v) { return ir.CreateTrunc(v, ir.getInt16Ty()); };
@@ -2541,7 +2546,7 @@ convert_dxil(
     // a pixel shader's helper lanes take no part: their atomics do nothing, so one would spin on a lock forever
     ir.SetInsertPoint(head->getTerminator());
     Value *lane = ctx.shader_type == D3D10_SB_PIXEL_SHADER
-                      ? ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {}))
+                      ? ir.CreateNot(helper_thread())
                       : (Value *)ir.getTrue();
     // Fibonacci hashing of the key, the table's mask in its word 0
     auto hash =
@@ -2676,7 +2681,7 @@ convert_dxil(
                     Value *group = nullptr) -> Value * {
     // Metal's half sums count the helper lanes a branch leaves out; given the identity, they add nothing
     if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && v->getType()->isHalfTy())
-      v = ir.CreateSelect(simd("simd_is_helper_thread", ir.getInt1Ty(), {}), identity, v);
+      v = ir.CreateSelect(helper_thread(), identity, v);
     if (v->getType()->getPrimitiveSizeInBits() != 64 && !group &&
         !(prefix && name == "sum" && v->getType()->isFloatingPointTy() && !air.HasAtomicMinMax64()))
       return simd(prefix ? "simd_prefix_exclusive_" + name : "simd_" + name, v->getType(), {v}, v->getType(), sign);
@@ -2734,7 +2739,7 @@ convert_dxil(
       auto lanes = llvm::BasicBlock::Create(ctx.llvm, "wave_op", ctx.function, join);
       skipped->getTerminator()->eraseFromParent();
       ir.SetInsertPoint(skipped);
-      ir.CreateCondBr(simd("simd_is_helper_thread", ir.getInt1Ty(), {}), join, lanes);
+      ir.CreateCondBr(helper_thread(), join, lanes);
       ir.SetInsertPoint(lanes);
       ir.SetInsertPoint(ir.CreateBr(join));
     }
@@ -2905,7 +2910,7 @@ convert_dxil(
         auto ctz = ctx.module.getOrInsertFunction(
             "air.ctz.i64", FunctionType::get(ir.getInt64Ty(), {ir.getInt64Ty(), ir.getInt1Ty()}, false)
         );
-        auto helper = simd("simd_is_helper_thread", ir.getInt1Ty(), {});
+        auto helper = helper_thread();
         auto real = lanes_where(ir.CreateNot(helper));
         auto active = lanes_where(ir.getTrue());
         auto lanes = ir.CreateSelect(ir.CreateICmpNE(real, ir.getInt64(0)), real, active);
@@ -3688,7 +3693,7 @@ convert_dxil(
       Value *writes = ir.getTrue();
       if (merge && ctx.shader_type == D3D10_SB_PIXEL_SHADER)
         writes = ir.CreateAnd(
-            ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {})),
+            ir.CreateNot(helper_thread()),
             ir.CreateCall(ctx.module.getOrInsertFunction(kFeedbackLaneWrites, FunctionType::get(ir.getInt1Ty(), false)))
         );
       auto ctz = ctx.module.getOrInsertFunction(
@@ -4359,7 +4364,7 @@ convert_dxil(
     }
     case IsHelperLane:
       ret =
-          ctx.shader_type == D3D10_SB_PIXEL_SHADER ? simd("simd_is_helper_thread", ir.getInt1Ty(), {}) : ir.getFalse();
+          ctx.shader_type == D3D10_SB_PIXEL_SHADER ? helper_thread() : ir.getFalse();
       break;
     case QuadVote:
       // DXIL's QuadVoteOpKind: any 0, all 1. a quad's helpers take part
@@ -5049,6 +5054,7 @@ convert_dxil_mesh_stage(
           .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
           .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
+          .noHelperQuery = bool(shader_flags & SM50_SHADER_FLAG_NO_HELPER_QUERY),
       },
       builder, nulldbg
   );
@@ -5206,6 +5212,7 @@ convert_dxil_ray_shader(
           .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
           .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
+          .noHelperQuery = bool(shader_flags & SM50_SHADER_FLAG_NO_HELPER_QUERY),
       },
       builder, nulldbg
   );

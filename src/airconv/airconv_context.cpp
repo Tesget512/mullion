@@ -171,6 +171,117 @@ AvoidConstantDividends(llvm::Module &M) {
   }
 }
 
+// InstCombine folds extractelement+trunc (and lshr+trunc) on integer vector function arguments (e.g., SV_GroupID
+// <3 x i32> -> <6 x i16>) into a narrow-vector bitcast followed by extractelement/shufflevector. Metal's AMD backend
+// (AMDRadeonX6000MTLDriver / MTLCompilerService) crashes with XPC_ERROR_CONNECTION_INTERRUPTED on bitcasts from
+// 32-bit/64-bit integer vector stage-input arguments to narrower element vectors. Rewrite those uses back to
+// extractelement + optional lshr + trunc directly on the wide vector argument.
+static void
+AvoidNarrowedVectorArgBitcasts(llvm::Module &M) {
+  if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "vector-arg-bitcasts"))
+    return;
+  std::vector<BitCastInst *> casts;
+  for (auto &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (auto &I : instructions(F)) {
+      auto *BC = dyn_cast<BitCastInst>(&I);
+      if (!BC)
+        continue;
+      auto *Arg = dyn_cast<Argument>(BC->getOperand(0));
+      auto *SrcTy = Arg ? dyn_cast<FixedVectorType>(Arg->getType()) : nullptr;
+      auto *DstTy = dyn_cast<FixedVectorType>(BC->getType());
+      if (!SrcTy || !DstTy)
+        continue;
+      auto *SrcElemTy = dyn_cast<IntegerType>(SrcTy->getElementType());
+      Type *DstElemTy = DstTy->getElementType();
+      if (!SrcElemTy || (!isa<IntegerType>(DstElemTy) && !DstElemTy->isFloatingPointTy()))
+        continue;
+      unsigned SrcBits = SrcElemTy->getBitWidth();
+      unsigned DstBits = DstElemTy->getPrimitiveSizeInBits();
+      if (DstBits == 0 || DstBits >= SrcBits || (SrcBits % DstBits) != 0)
+        continue;
+      unsigned Factor = SrcBits / DstBits;
+      if ((Factor & (Factor - 1)) != 0)
+        continue;
+      casts.push_back(BC);
+    }
+  }
+  for (BitCastInst *BC : casts) {
+    auto *Arg = cast<Argument>(BC->getOperand(0));
+    auto *SrcTy = cast<FixedVectorType>(Arg->getType());
+    auto *DstTy = cast<FixedVectorType>(BC->getType());
+    auto *SrcElemTy = cast<IntegerType>(SrcTy->getElementType());
+    Type *DstElemTy = DstTy->getElementType();
+    unsigned SrcBits = SrcElemTy->getBitWidth();
+    unsigned DstBits = DstElemTy->getPrimitiveSizeInBits();
+    unsigned Factor = SrcBits / DstBits;
+    unsigned ShiftLog2 = 0;
+    for (unsigned f = Factor; f > 1; f >>= 1)
+      ++ShiftLog2;
+    Type *DstIntTy = IntegerType::get(M.getContext(), DstBits);
+
+    auto extractLane = [&](IRBuilder<> &B, uint64_t LaneIdx) -> Value * {
+      if (LaneIdx >= DstTy->getNumElements())
+        return PoisonValue::get(DstElemTy);
+      uint64_t SrcIdx = LaneIdx / Factor;
+      unsigned ShiftBits = unsigned((LaneIdx % Factor) * DstBits);
+      Value *Wide = B.CreateExtractElement(Arg, SrcIdx);
+      Value *Shifted = ShiftBits ? B.CreateLShr(Wide, ConstantInt::get(SrcElemTy, ShiftBits)) : Wide;
+      Value *Narrow = B.CreateTrunc(Shifted, DstIntTy);
+      return DstElemTy == DstIntTy ? Narrow : B.CreateBitCast(Narrow, DstElemTy);
+    };
+
+    std::vector<User *> users(BC->user_begin(), BC->user_end());
+    for (User *U : users) {
+      if (auto *EE = dyn_cast<ExtractElementInst>(U)) {
+        if (EE->getVectorOperand() != BC)
+          continue;
+        IRBuilder<> B(EE);
+        Value *Replacement = nullptr;
+        if (auto *CI = dyn_cast<ConstantInt>(EE->getIndexOperand())) {
+          Replacement = extractLane(B, CI->getZExtValue());
+        } else {
+          Value *IdxVal = EE->getIndexOperand();
+          Type *IdxTy = IdxVal->getType();
+          Value *SrcIdx = B.CreateLShr(IdxVal, ConstantInt::get(IdxTy, ShiftLog2));
+          Value *Lane = B.CreateAnd(IdxVal, ConstantInt::get(IdxTy, Factor - 1));
+          Value *LaneW = B.CreateZExtOrTrunc(Lane, SrcElemTy);
+          Value *ShiftAmt = B.CreateMul(LaneW, ConstantInt::get(SrcElemTy, DstBits));
+          Value *Wide = B.CreateExtractElement(Arg, SrcIdx);
+          Value *Shifted = B.CreateLShr(Wide, ShiftAmt);
+          Value *Narrow = B.CreateTrunc(Shifted, DstIntTy);
+          Replacement = DstElemTy == DstIntTy ? Narrow : B.CreateBitCast(Narrow, DstElemTy);
+        }
+        EE->replaceAllUsesWith(Replacement);
+        EE->eraseFromParent();
+      } else if (auto *SV = dyn_cast<ShuffleVectorInst>(U)) {
+        if (SV->getOperand(0) != BC || (!isa<UndefValue>(SV->getOperand(1)) && SV->getOperand(1) != BC))
+          continue;
+        IRBuilder<> B(SV);
+        Value *Res = PoisonValue::get(SV->getType());
+        unsigned OutElts = cast<FixedVectorType>(SV->getType())->getNumElements();
+        for (unsigned i = 0; i < OutElts; i++) {
+          int MaskIdx = SV->getMaskValue(i);
+          if (MaskIdx < 0)
+            continue;
+          uint64_t LaneIdx = uint64_t(MaskIdx);
+          if (LaneIdx >= DstTy->getNumElements()) {
+            if (SV->getOperand(1) != BC)
+              continue;
+            LaneIdx -= DstTy->getNumElements();
+          }
+          Res = B.CreateInsertElement(Res, extractLane(B, LaneIdx), i);
+        }
+        SV->replaceAllUsesWith(Res);
+        SV->eraseFromParent();
+      }
+    }
+    if (BC->use_empty())
+      BC->eraseFromParent();
+  }
+}
+
 bool
 runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // a pixel shader that was not shaded coarsely keeps every lane's writes
@@ -293,6 +404,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   MPM.run(M, MAM);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
+  AvoidNarrowedVectorArgBitcasts(M);
   return true;
 }
 
