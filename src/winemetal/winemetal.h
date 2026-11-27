@@ -2248,7 +2248,7 @@ WINEMETAL_API bool MTLBinaryArchive_serialize(obj_handle_t archive, const char *
 // to an archive at a time, and none while it is written: adds of the same function from two threads leave the
 // archive with an entry Metal faults on, then or when it writes the archive (macOS 27.3,
 // -[MTLBinaryEntry internalInitWithData:reflectionBlock:binaryPosition:])
-WINEMETAL_API void MTLBinaryArchive_add(obj_handle_t archive, obj_handle_t pipeline);
+WINEMETAL_API bool MTLBinaryArchive_add(obj_handle_t archive, obj_handle_t pipeline);
 
 WINEMETAL_API obj_handle_t DispatchData_alloc_init(uint64_t native_ptr, uint64_t length);
 

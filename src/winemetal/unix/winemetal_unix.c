@@ -4746,28 +4746,34 @@ _MTLBinaryArchive_serialize(void *obj) {
 
 static NTSTATUS
 _MTLBinaryArchive_add(void *obj) {
-  struct unixcall_generic_obj_obj_noret *params = obj;
+  struct unixcall_generic_obj_obj_bool_ret *params = obj;
+  BOOL added = NO;
   @autoreleasepool {
     id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->handle;
     id pipeline = (id)params->arg, descriptor = objc_getAssociatedObject(pipeline, &archive_descriptor);
     NSError *err = nil;
-    // the archives the pipeline was looked up in are not asked again: one of them may have been lost to a fault in
-    // Metal since, and holds whoever asks it
-    [descriptor setBinaryArchives:nil];
-    if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class])
-      [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
-    else if ([descriptor isKindOfClass:MTLComputePipelineDescriptor.class])
-      [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&err];
+    if (descriptor) {
+      // the archives the pipeline was looked up in are not asked again: one of them may have been lost to a fault in
+      // Metal since, and holds whoever asks it
+      [descriptor setBinaryArchives:nil];
+      if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class])
+        added = [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+      else if ([descriptor isKindOfClass:MTLComputePipelineDescriptor.class])
+        added = [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&err];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-    else if (@available(macOS 15, *)) {
-      if ([descriptor isKindOfClass:MTLMeshRenderPipelineDescriptor.class])
-        [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
-      else if ([descriptor isKindOfClass:MTLTileRenderPipelineDescriptor.class])
-        [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
-    }
+      else if (@available(macOS 15, *)) {
+        if ([descriptor isKindOfClass:MTLMeshRenderPipelineDescriptor.class]) {
+          if ([archive.device supportsFamily:MTLGPUFamilyApple7])
+            added = [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+        } else if ([descriptor isKindOfClass:MTLTileRenderPipelineDescriptor.class]) {
+          added = [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+        }
+      }
 #endif
+    }
     objc_setAssociatedObject(pipeline, &archive_descriptor, nil, OBJC_ASSOCIATION_RETAIN);
   }
+  params->ret = added ? true : false;
   return STATUS_SUCCESS;
 }
 

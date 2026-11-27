@@ -773,6 +773,10 @@ public:
   template <typename Info, typename Make>
   auto
   Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
+    if constexpr (std::is_same_v<Info, WMTMeshRenderPipelineInfo>) {
+      if (!GetMTLDevice().supportsFamily(WMTGPUFamilyApple7))
+        return make(info, error);
+    }
     std::shared_lock lock(archive_lock);
     auto archives = PipelineArchives();
     if (archives.empty())

@@ -242,6 +242,12 @@ struct unixcall_generic_obj_obj_noret {
   obj_handle_t arg;
 };
 
+struct unixcall_generic_obj_obj_bool_ret {
+  obj_handle_t handle;
+  obj_handle_t arg;
+  bool ret;
+};
+
 struct unixcall_generic_obj_obj_obj_noret {
   obj_handle_t handle;
   obj_handle_t arg0;

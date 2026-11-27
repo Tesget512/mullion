@@ -193,6 +193,7 @@ struct RenderEncoderData : EncoderData {
   uint32_t scissors = 0, viewports = 0;
   bool use_tessellation = 0;
   bool use_geometry = 0;
+  bool has_gs_draw = false;
   // a clear pass's: what another clear needs to join it (JoinableClear)
   uint8_t clear_sample_count = 0;
 };

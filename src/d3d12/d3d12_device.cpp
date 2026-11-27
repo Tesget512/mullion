@@ -319,6 +319,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // many its last shard has
   std::deque<std::pair<WMT::Reference<WMT::Object>, Sha1Digest>> archive_adds_;
   uint32_t shard_archived_ = 0;
+  size_t next_archive_shard_ = 0;
   // the archive opened on a compile thread once a pipeline is left to its first draw (InArchive), which would open it
   // otherwise: its files take seconds to open
   std::once_flag archive_ahead_;
@@ -582,13 +583,22 @@ public:
       auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
       archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "_");
       WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
-      // shards are read in order up to the first one Metal cannot read (none yet, or a damaged one), where this
-      // launch's shards start
-      while (archives_.size() + 1 < kMaxArchives)
-        if (auto read = GetMTLDevice().newBinaryArchive(ShardPath(archives_.size()).c_str(), error))
+      // shards are read in order, skipping any missing or damaged ones, up to consecutive misses or kMaxArchives;
+      // new shards written by this launch start after the highest loaded shard index
+      constexpr size_t kMaxConsecutiveShardMisses = 32;
+      size_t consecutive_misses = 0;
+      for (size_t shard = 0;
+           archives_.size() + 1 < kMaxArchives && consecutive_misses < kMaxConsecutiveShardMisses;
+           shard++) {
+        WMT::Reference<WMT::Error> read_err;
+        if (auto read = GetMTLDevice().newBinaryArchive(ShardPath(shard).c_str(), read_err)) {
           archives_.push_back(std::move(read));
-        else
-          break;
+          next_archive_shard_ = shard + 1;
+          consecutive_misses = 0;
+        } else {
+          consecutive_misses++;
+        }
+      }
       archives_.push_back(std::move(added));
       for (auto &archive : archives_)
         archive_handles_.push_back(archive.handle);
@@ -644,26 +654,32 @@ public:
         auto [pipeline, key] = std::move(archive_adds_.front());
         archive_adds_.pop_front();
         lock.unlock();
+        bool added = false;
         // every shard was lost to a fault in Metal and no new one could be made: the pipelines are not kept
         if (!archives_.empty())
-          archives_.back().add(pipeline);
-        keys.push_back(key);
+          added = archives_.back().add(pipeline);
         pipeline = nullptr;
         lock.lock();
-        shard_archived_++;
+        if (added) {
+          keys.push_back(key);
+          shard_archived_++;
+        }
       }
       if (shard_archived_ < kPipelinesPerArchive && !archive_closing_ &&
           archive_changed_.wait_for(lock, took, [&] { return archive_closing_ || !archive_adds_.empty(); }))
         continue;
-      if (!shard_archived_)
-        return;
+      if (!shard_archived_) {
+        if (archive_closing_ && archive_adds_.empty())
+          return;
+        continue;
+      }
       bool last = archive_closing_ && archive_adds_.empty();
       lock.unlock();
       auto start = std::chrono::steady_clock::now();
       WMT::Reference<WMT::Error> error;
       std::string path;
       if (!archives_.empty()) {
-        path = ShardPath(archives_.size() - 1);
+        path = ShardPath(next_archive_shard_);
         std::lock_guard whole(archive_lock);
         if (!archives_.back().serialize(path.c_str(), error)) {
           // Metal faulted writing the shard and holds its queue from then on, so a pipeline looked up in it, and its
@@ -673,7 +689,8 @@ public:
           archives_.back().handle = NULL_OBJECT_HANDLE;
           archives_.pop_back();
           archive_handles_.pop_back();
-        } else {
+        } else if (!error) {
+          next_archive_shard_++;
           auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
           for (auto &key : keys)
             cache.setArchived(ArchiveKey(key));

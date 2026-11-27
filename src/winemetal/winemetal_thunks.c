@@ -1394,12 +1394,14 @@ MTLBinaryArchive_serialize(obj_handle_t archive, const char *url, obj_handle_t *
   return !status;
 }
 
-WINEMETAL_API void
+WINEMETAL_API bool
 MTLBinaryArchive_add(obj_handle_t archive, obj_handle_t pipeline) {
-  struct unixcall_generic_obj_obj_noret params;
+  struct unixcall_generic_obj_obj_bool_ret params;
   params.handle = archive;
   params.arg = pipeline;
+  params.ret = false;
   UNIX_CALL(WMTUnixBinaryArchiveAdd, &params);
+  return params.ret;
 }
 
 WINEMETAL_API obj_handle_t

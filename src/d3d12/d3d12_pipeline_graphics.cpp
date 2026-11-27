@@ -982,17 +982,64 @@ protected:
                                      : SM50_GEOMETRY_PAYLOAD_SIZE;
     // `later`: Metal's compile of it into `*target` on a compile thread (DeferredPipeline), as a plain pipeline's.
     // its functions are made here, where what is wrong with the shaders shows, and go with it
+    auto log_geometry_pso_fail =
+        [this, inputs, info, pso_gs, strip, counting, primitive, pass_through, single, mesh_only, rasterized,
+         vs_h = uint64_t(vs_func.handle), gs_h = uint64_t(gs_func.handle)](const char *path_tag) {
+          auto &inp = *inputs;
+          std::string layouts;
+          for (unsigned i = 0; i < 32; i++) {
+            if (inp.varying_layout.masks[i] || inp.varying_layout.vectors[i][0] || inp.varying_layout.vectors[i][1])
+              layouts += str::format(" r", i, "=0x", std::hex, uint32_t(inp.varying_layout.masks[i]),
+                                     "/0x", uint32_t(inp.varying_layout.vectors[i][0]),
+                                     ",0x", uint32_t(inp.varying_layout.vectors[i][1]), std::dec);
+          }
+          std::string rt_fmts;
+          for (unsigned i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
+            if (info.colors[i].pixel_format)
+              rt_fmts += str::format(" rt", i, "=", uint32_t(info.colors[i].pixel_format));
+          }
+          ERR("Geometry PSO diag path=", path_tag,
+              " in_archive=", device_->InArchive(library_key) ? 1 : 0,
+              " strip=", strip ? 1 : 0,
+              " counting=", counting ? 1 : 0,
+              " prim=", primitive,
+              " pass_through=", pass_through ? 1 : 0,
+              " single=", single ? 1 : 0,
+              " mesh_only=", mesh_only ? 1 : 0,
+              " rasterized=", rasterized ? 1 : 0,
+              " vs_func=", vs_h,
+              " gs_func=", gs_h,
+              " ps_func=", uint64_t(inp.ps.handle),
+              " obj_fn=", uint64_t(info.object_function),
+              " mesh_fn=", uint64_t(info.mesh_function),
+              " frag_fn=", uint64_t(info.fragment_function),
+              " payload=", info.payload_memory_length,
+              " rtv_mask=0x", std::hex, rtv_mask,
+              " dsv_mask=0x", dsv_mask,
+              " flat=0x", pso_gs.flat_inputs,
+              " nopersp=0x", pso_gs.noperspective_inputs, std::dec,
+              " clip=", pso_gs.clip_distance_varyings ? 1 : 0,
+              " cull=", pso_gs.cull_distance_varyings ? 1 : 0,
+              " dsv_fmt=", uint32_t(info.depth_pixel_format),
+              rt_fmts,
+              " layout_type=", uint32_t(inp.varying_layout.type),
+              layouts);
+        };
     if (later) {
-      later->push_back([this, target, inputs, info, vs_func, gs_func, statistics = std::move(statistics)]() mutable {
+      later->push_back([this, target, inputs, info, vs_func, gs_func, log_geometry_pso_fail,
+                        statistics = std::move(statistics)]() mutable {
         WMT::Reference<WMT::Error> err;
-        if (!(*target = CreatePipeline(info, err, std::move(statistics))))
+        if (!(*target = CreatePipeline(info, err, std::move(statistics)))) {
           ERR("Failed to create geometry PSO of shaders ", name, ": ", err.description().getUTF8String());
+          log_geometry_pso_fail("Deferred");
+        }
       });
       status = S_OK;
       return variant;
     }
     if (!(variant = CreatePipeline(info, err, std::move(statistics)))) {
       ERR("Failed to create geometry PSO of shaders ", name, ": ", err.description().getUTF8String());
+      log_geometry_pso_fail("Sync");
       DumpShaders({VS, GS});
     } else {
       status = S_OK;

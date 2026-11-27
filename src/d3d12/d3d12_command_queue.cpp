@@ -1684,12 +1684,21 @@ public:
         own--;
       };
       const uint32_t *decided = nullptr;
+      static const bool log_gs_draws = env::getEnvVar("MULLION_D3D12_LOG_GS_DRAWS") == "1";
       while (current) {
         // with MULLION_D3D12_ISOLATE set every pass is a command buffer that is waited for, and the trace names each:
         // the last one named is the one the GPU does not finish
         if (isolate) {
           settle();
           Trace("pass ", current->id, " of kind ", uint32_t(current->type), " starts");
+        }
+        if (log_gs_draws && current->type == EncoderType::Render &&
+            static_cast<RenderEncoderData *>(current)->has_gs_draw) {
+          Logger::info(str::format(
+              "[GS_SUBMIT] pass=", current->id,
+              " isolate=", isolate ? 1 : 0,
+              " event=", current->event_path ? current->event_path : ""
+          ));
         }
         // indirect dimensions and bindings are read only after their resolver has finished
         if (current->type == EncoderType::ComputeParts && static_cast<ComputePartsEncoderData *>(current)->indirect)

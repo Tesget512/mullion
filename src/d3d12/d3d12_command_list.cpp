@@ -1978,6 +1978,64 @@ public:
     auto stage = mesh_only ? WMTRenderCommandSetMeshBuffer : WMTRenderCommandSetObjectBuffer;
     EncodeBuffer(stage, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
     EncodeBuffer(stage, args_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+    uint32_t mesh_threads = pso_graphics_->conservative_hull ? SM50_CONSERVATIVE_HULL_POINTS : 1;
+    static const bool log_gs_draws = env::getEnvVar("MULLION_D3D12_LOG_GS_DRAWS") == "1";
+    if (log_gs_draws) {
+      auto *re = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+      if (re)
+        re->has_gs_draw = true;
+      uint64_t pass_id = re ? re->id : 0;
+      uint32_t start_loc = 0;
+      int32_t base_vtx = 0;
+      bool is_indexed = false;
+      if constexpr (std::is_same_v<Arguments, D3D12_DRAW_INDEXED_ARGUMENTS>) {
+        is_indexed = true;
+        start_loc = Args.StartIndexLocation;
+        base_vtx = Args.BaseVertexLocation;
+      } else {
+        start_loc = Args.StartVertexLocation;
+      }
+      std::string rt_info;
+      for (unsigned i = 0; i < num_rtvs; i++) {
+        if ((pso_graphics_->rtv_mask & (1u << i)) && rtvs[i].Texture) {
+          rt_info += str::format(" rt", i, "=", rtvs[i].Width, "x", rtvs[i].Height, "x",
+                                 rtvs[i].RenderTargetArrayLength, ":fmt",
+                                 uint32_t(rtvs[i].Texture->pixelFormat(rtvs[i].View)));
+        }
+      }
+      if (dsv.Texture && pso_graphics_->dsv_mask) {
+        rt_info += str::format(" dsv=", dsv.Width, "x", dsv.Height, "x", dsv.RenderTargetArrayLength,
+                               ":fmt", uint32_t(dsv.Texture->pixelFormat(dsv.View)));
+      }
+      Logger::info(str::format(
+          "[GS_DRAW] pass=", pass_id,
+          " pso=", pso_graphics_->name,
+          " indirect=0 indexed=", is_indexed ? 1 : 0,
+          " topo=", uint32_t(topology_),
+          " idx_fmt=", uint32_t(View.Format),
+          " idx_bytes=", View.SizeInBytes,
+          " strip_cut=", uint32_t(pso_graphics_->strip_cut),
+          " count=", Count,
+          " inst=", Args.InstanceCount,
+          " start=", start_loc,
+          " base_vtx=", base_vtx,
+          " start_inst=", Args.StartInstanceLocation,
+          " mesh_only=", mesh_only ? 1 : 0,
+          " warps=", warps,
+          " vtx_per_warp=", vertex_per_warp,
+          " inc=", increment,
+          " max_parts=", *parts,
+          " mesh_threads=", mesh_threads,
+          " vtx_regs=", pso_graphics_->vertex_registers,
+          " gs_inst=", pso_graphics_->gs_instances,
+          " mesh_inst=", pso_graphics_->mesh_instances,
+          " so=", pso_graphics_->stream_output ? 1 : 0,
+          " payload=", mesh_only ? 0 : SM50_GEOMETRY_PAYLOAD_SIZE,
+          " rt=", re ? re->render_target_width : 0, "x", re ? re->render_target_height : 0,
+          "x", re ? re->render_target_array_length : 0,
+          rt_info
+      ));
+    }
     auto draw = [&] {
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_geometry_draw>();
       cmd.type = mesh_only ? WMTRenderCommandMullionMeshDraw : WMTRenderCommandMullionGeometryDraw;
@@ -1987,7 +2045,7 @@ public:
       cmd.vertex_per_warp = vertex_per_warp;
       cmd.max_object_threadgroups = *parts;
       // a conservative hull's points, a thread each
-      cmd.mesh_threads = pso_graphics_->conservative_hull ? SM50_CONSERVATIVE_HULL_POINTS : 1;
+      cmd.mesh_threads = mesh_threads;
     };
     if (!pso_graphics_->stream_output)
       return draw();
@@ -4396,6 +4454,42 @@ public:
           ),
           UINT32_MAX
       );
+      static const bool log_gs_draws = env::getEnvVar("MULLION_D3D12_LOG_GS_DRAWS") == "1";
+      if (log_gs_draws) {
+        auto *re = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+        if (re)
+          re->has_gs_draw = true;
+        std::string rt_info;
+        for (unsigned i = 0; i < num_rtvs; i++) {
+          if ((pso_graphics_->rtv_mask & (1u << i)) && rtvs[i].Texture) {
+            rt_info += str::format(" rt", i, "=", rtvs[i].Width, "x", rtvs[i].Height, "x",
+                                   rtvs[i].RenderTargetArrayLength, ":fmt",
+                                   uint32_t(rtvs[i].Texture->pixelFormat(rtvs[i].View)));
+          }
+        }
+        if (dsv.Texture && pso_graphics_->dsv_mask) {
+          rt_info += str::format(" dsv=", dsv.Width, "x", dsv.Height, "x", dsv.RenderTargetArrayLength,
+                                 ":fmt", uint32_t(dsv.Texture->pixelFormat(dsv.View)));
+        }
+        Logger::info(str::format(
+            "[GS_DRAW] pass=", re ? re->id : 0,
+            " pso=", pso_graphics_->name,
+            " indirect=1 sig_type=", uint32_t(sig->CommandType),
+            " max_cmds=", MaxCommandCount,
+            " has_cnt=", CountBufferAddress != 0 ? 1 : 0,
+            " topo=", uint32_t(topology_),
+            " idx_fmt=", uint32_t(cmd->index_buffer_format),
+            " idx_bytes=", cmd->index_buffer_size,
+            " strip_cut=", uint32_t(pso_graphics_->strip_cut),
+            " threads=", cmd->geometry_threads,
+            " inc=", cmd->geometry_increment,
+            " max_warps=", cmd->geometry_max_warps,
+            " so=", pso_graphics_->stream_output ? 1 : 0,
+            " rt=", re ? re->render_target_width : 0, "x", re ? re->render_target_height : 0,
+            "x", re ? re->render_target_array_length : 0,
+            rt_info
+        ));
+      }
     }
     if (!encode_binding)
       return;
