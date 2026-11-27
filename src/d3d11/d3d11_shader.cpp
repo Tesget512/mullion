@@ -118,6 +118,29 @@ private:
   WMT::Reference<WMT::Function> function_;
 };
 
+static void
+hash_varying_layout(Sha1HashState &h, const ShaderVaryingLayout &layout) {
+  if (!layout.enabled)
+    return;
+  h.update(uint8_t(1));
+  h.update(layout.masks);
+  h.update(layout.vectors);
+}
+
+static void *
+chain_varying_layout(const ShaderVaryingLayout &layout, SM50_SHADER_VARYING_LAYOUT_DATA &data, void *next) {
+  if (!layout.enabled)
+    return next;
+  data.type = SM50_SHADER_VARYING_LAYOUT;
+  data.next = next;
+  std::copy(layout.masks.begin(), layout.masks.end(), data.masks);
+  for (size_t reg = 0; reg < layout.vectors.size(); reg++) {
+    data.vectors[reg][0] = layout.vectors[reg][0];
+    data.vectors[reg][1] = layout.vectors[reg][1];
+  }
+  return &data;
+}
+
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
@@ -129,22 +152,25 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.clip_distance_varyings);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->sha1());
+  hash_varying_layout(h, variant.varying_layout);
   auto variant_digest = h.final();
   std::string func_name = "vs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
+    SM50_SHADER_VARYING_LAYOUT_DATA data_varying_layout{};
     SM50_SHADER_GS_PASS_THROUGH_DATA data_gs_passthrough;
     data_gs_passthrough.type = SM50_SHADER_GS_PASS_THROUGH;
     data_gs_passthrough.DataEncoded = variant.gs_passthrough;
     data_gs_passthrough.RasterizationDisabled = variant.rasterization_disabled;
     data_gs_passthrough.ClipDistanceVaryings = variant.clip_distance_varyings;
     data_gs_passthrough.CullDistanceVaryings = false;
-    data_gs_passthrough.next = common;
+    void *tail = chain_varying_layout(variant.varying_layout, data_varying_layout, common);
+    data_gs_passthrough.next = tail;
     if (variant.input_layout_handle) {
       data_gs_passthrough.next = &data_ia_layout;
       data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-      data_ia_layout.next = common;
+      data_ia_layout.next = tail;
       data_ia_layout.slot_mask = variant.input_layout_handle->input_slot_mask();
       data_ia_layout
           .num_elements = variant.input_layout_handle->input_layout_element(
@@ -189,6 +215,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.clip_distances);
   h.update(variant.blend);
   h.update(variant.no_minmax_filter);
+  hash_varying_layout(h, variant.varying_layout);
   auto variant_digest = h.final();
   std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
@@ -199,7 +226,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     auto specialized_common = *common;
     if (variant.no_minmax_filter)
       specialized_common.flags |= SM50_SHADER_FLAG_NO_MINMAX_FILTER;
-    data.next = &specialized_common;
+    SM50_SHADER_VARYING_LAYOUT_DATA data_varying_layout{};
+    data.next = chain_varying_layout(variant.varying_layout, data_varying_layout, &specialized_common);
     data.sample_mask = variant.sample_mask;
     data.dual_source_blending = variant.dual_source_blending;
     data.disable_depth_output = variant.disable_depth_output;

@@ -21,6 +21,7 @@
 #include "mullion_format.hpp"
 #include "mullion_stream_output.hpp"
 #include "mullion_shader_cache.hpp"
+#include "mullion_varying_layout.hpp"
 #include "tessellation_limits.hpp"
 #include "util_env.hpp"
 #include "com/com_object.hpp"
@@ -159,132 +160,6 @@ constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
     // 1111
     WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue | WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
 };
-
-// User values in a traditional stage interface keep their D3D register and lanes. Metal's field names are not a
-// substitute for validating that those lanes carry the declared semantic.
-static HRESULT
-BuildVertexPixelUserLayout(
-    const D3D12_SHADER_BYTECODE &vs, const D3D12_SHADER_BYTECODE &ps, SM50_SHADER_VARYING_LAYOUT_DATA &layout,
-    bool pack, uint32_t scalar_registers, uint32_t clip_distances, uint32_t clip_varyings, uint32_t cull_varyings,
-    bool &may_exceed_budget
-) {
-  using namespace microsoft;
-  CSignatureParser outputs, inputs;
-  if (FAILED(DXBCGetOutputSignature(vs.pShaderBytecode, &outputs)) ||
-      FAILED(DXBCGetInputSignature(ps.pShaderBytecode, &inputs))) {
-    ERR("CreatePipelineState: could not read VS output or PS input signature");
-    return E_INVALIDARG;
-  }
-  const D3D11_SIGNATURE_PARAMETER *out, *in;
-  const auto num_out = outputs.GetParameters(&out), num_in = inputs.GetParameters(&in);
-  for (uint32_t i = 0; i < num_in; i++) {
-    const auto &input = in[i];
-    if (input.SystemValue != D3D10_SB_NAME_UNDEFINED) {
-      if (input.Register < std::size(layout.masks)) {
-        scalar_registers |= 1u << input.Register;
-        if (input.SystemValue == D3D10_SB_NAME_CLIP_DISTANCE ||
-            input.SystemValue == D3D10_SB_NAME_CULL_DISTANCE)
-          layout.masks[input.Register] |= input.Mask;
-      }
-      continue;
-    }
-    if (input.Register == ~0u)
-      continue;
-    bool matched = false;
-    for (uint32_t j = 0; j < num_out; j++) {
-      const auto &output = out[j];
-      if (output.SystemValue == D3D10_SB_NAME_UNDEFINED && output.Register == input.Register &&
-          input.Register < std::size(layout.masks) &&
-          output.SemanticIndex == input.SemanticIndex && !strcasecmp(output.SemanticName, input.SemanticName) &&
-          output.ComponentType == input.ComponentType && (output.Mask & input.Mask) == input.Mask &&
-          !(output.NeverWrites_Mask & input.AlwaysReads_Mask & input.Mask)) {
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) {
-      ERR("CreatePipelineState: incompatible VS output for PS input ", input.SemanticName, "[", input.SemanticIndex,
-          "] at register ", input.Register, ", mask ", uint32_t(input.Mask));
-      return E_INVALIDARG;
-    }
-    // AlwaysReads is not a may-read mask. Keep declared lanes used by explicit evaluation too.
-    layout.masks[input.Register] |= input.Mask;
-    if (!pack)
-      continue;
-    switch (input.ComponentType) {
-    case D3D10_SB_REGISTER_COMPONENT_FLOAT32:
-      layout.vectors[input.Register][0] |= input.Mask;
-      break;
-    case D3D10_SB_REGISTER_COMPONENT_SINT32:
-    case D3D10_SB_REGISTER_COMPONENT_UINT32:
-      layout.vectors[input.Register][1] |= input.Mask;
-      break;
-    default:
-      scalar_registers |= 1u << input.Register;
-      break;
-    }
-  }
-  uint32_t fields = 0, components = 0;
-  bool counted_position = false, counted_rt_index = false, counted_vp_index = false;
-  for (uint32_t i = 0; i < num_out; i++) {
-    if (out[i].SystemValue == D3D10_SB_NAME_UNDEFINED)
-      continue;
-    if (out[i].Register < std::size(layout.masks)) {
-      scalar_registers |= 1u << out[i].Register;
-      if (out[i].SystemValue == D3D12_SB_NAME_SHADINGRATE)
-        layout.masks[out[i].Register] = 0xf;
-    }
-    switch (out[i].SystemValue) {
-    case D3D10_SB_NAME_POSITION:
-      if (!std::exchange(counted_position, true)) {
-        ++fields;
-        components += 4;
-      }
-      break;
-    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
-      if (!std::exchange(counted_rt_index, true)) {
-        ++fields;
-        ++components;
-      }
-      break;
-    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
-      if (!std::exchange(counted_vp_index, true)) {
-        ++fields;
-        ++components;
-      }
-      break;
-    default:
-      break;
-    }
-  }
-  if (clip_varyings) {
-    fields += clip_varyings;
-    components += clip_varyings;
-  } else if (clip_distances) {
-    ++fields;
-    components += clip_distances;
-  }
-  if (cull_varyings) {
-    fields += cull_varyings;
-    components += cull_varyings;
-  }
-  // D3D11.3 16.4: the pixel shader interpolates a register one way. Never pack system values or special access modes.
-  for (uint32_t reg = 0; reg < std::size(layout.vectors); reg++) {
-    const uint32_t reg_components = std::popcount(layout.masks[reg]);
-    components += reg_components;
-    fields += reg_components;
-    for (auto &group : layout.vectors[reg]) {
-      const uint32_t width = std::popcount(group);
-      if ((scalar_registers >> reg & 1) || width < 2)
-        group = 0;
-      else
-        fields -= width - 1;
-    }
-  }
-  // Estimate selects synchronous Metal linking on non-Apple7 GPUs; Metal decides final validity.
-  may_exceed_budget = pack && (fields > 32 || components > 124);
-  return S_OK;
-}
 
 // the scalar varyings a pixel shader takes from the stage before it, of the 124 Metal passes (its input signature: what
 // is neither generated nor the position)
@@ -1880,9 +1755,9 @@ public:
       varying_layout.type = SM50_SHADER_VARYING_LAYOUT;
       const uint32_t scalar_registers =
           ref_ps.PixelShader.ScalarVaryingInputs | (sample_mask != ~0u ? ref_ps.PixelShader.CentroidVaryingInputs : 0u);
-      if (FAILED(hr = BuildVertexPixelUserLayout(
-              pDesc->VS, pDesc->PS, varying_layout, pack_varyings, scalar_registers, ref_vs.ClipDistances, clips, culls,
-              may_exceed_varying_budget)))
+      if (FAILED(hr = BuildVertexPixelUserLayoutFromDXBC(pDesc->VS.pShaderBytecode, pDesc->PS.pShaderBytecode, varying_layout,
+                                                 pack_varyings, scalar_registers, ref_vs.ClipDistances, clips, culls,
+                                                 may_exceed_varying_budget, true)))
         return hr;
     }
     const bool packed = std::any_of(std::begin(varying_layout.vectors), std::end(varying_layout.vectors),

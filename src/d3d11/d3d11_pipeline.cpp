@@ -3,7 +3,9 @@
 #include "d3d11_pipeline.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
+#include "mullion_varying_layout.hpp"
 #include "log/log.hpp"
+#include <algorithm>
 #include <atomic>
 
 namespace mullion {
@@ -25,15 +27,52 @@ public:
       unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(pDesc->ColorAttachmentFormats[i])) << i);
     }
 
+    ShaderVaryingLayout vs_layout{};
+    ShaderVaryingLayout ps_layout{};
+    const auto vs_out_sig = pDesc->VertexShader->output_signature();
+    const auto ps_in_sig = pDesc->PixelShader ? pDesc->PixelShader->input_signature()
+                                              : std::span<const VaryingSignatureParam>{};
+    const bool pack_varyings = pDesc->PixelShader && pDesc->GSPassthrough == ~0u &&
+                               !vs_out_sig.empty() && !ps_in_sig.empty() &&
+                               !pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7);
+    if (pack_varyings) {
+      const uint32_t samples = std::max<uint32_t>(pDesc->SampleCount, 1u);
+      const uint32_t all_samples = samples >= 32 ? ~0u : (1u << samples) - 1u;
+      const auto &vs_refl = pDesc->VertexShader->reflection();
+      const auto &ps_refl = pDesc->PixelShader->reflection();
+      const uint32_t scalar_registers =
+          ps_refl.PixelShader.ScalarVaryingInputs |
+          ((pDesc->SampleMask & all_samples) != all_samples ? ps_refl.PixelShader.CentroidVaryingInputs : 0u);
+      SM50_SHADER_VARYING_LAYOUT_DATA layout{};
+      layout.type = SM50_SHADER_VARYING_LAYOUT;
+      bool may_exceed_budget = false;
+      if (SUCCEEDED(BuildVertexPixelUserLayout(
+              vs_out_sig, ps_in_sig, layout, true, scalar_registers, vs_refl.ClipDistances, pDesc->ClipDistances, 0,
+              may_exceed_budget, false))) {
+        vs_layout.enabled = true;
+        std::copy(std::begin(layout.masks), std::end(layout.masks), vs_layout.masks.begin());
+        for (size_t reg = 0; reg < vs_layout.vectors.size(); reg++) {
+          vs_layout.vectors[reg][0] = layout.vectors[reg][0];
+          vs_layout.vectors[reg][1] = layout.vectors[reg][1];
+        }
+        const bool packed = std::any_of(std::begin(layout.vectors), std::end(layout.vectors),
+                                        [](const auto &groups) { return groups[0] || groups[1]; });
+        if (packed)
+          ps_layout = vs_layout;
+      }
+    }
+
     VertexShader = pDesc->VertexShader->get_shader(ShaderVariantVertex{
-        pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled, pDesc->ClipDistances != 0});
+        pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled, pDesc->ClipDistances != 0,
+        vs_layout});
 
     if (pDesc->PixelShader) {
       PixelShader = pDesc->PixelShader->get_pixel_shader(ShaderVariantPixel{
           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
           depth_stencil_format == WMTPixelFormatInvalid,
           unorm_output_reg_mask, pDesc->PipelineStatistics, pDesc->BlendState->IsAlphaToCoverage(),
-          pDesc->CenteredSamples, pDesc->SingleRasterSample, pDesc->PairedSamples, pDesc->ClipDistances},
+          pDesc->CenteredSamples, pDesc->SingleRasterSample, pDesc->PairedSamples, pDesc->ClipDistances,
+          {}, {}, false, ps_layout},
           {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering);
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {

@@ -9,6 +9,7 @@
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
 #include "mullion_shader_cache.hpp"
+#include "mullion_varying_layout.hpp"
 #include <variant>
 
 struct MTL_COMPILED_SHADER {
@@ -97,17 +98,26 @@ public:
   ManagedShader GetManagedShader() { return shader; }
 };
 
+struct ShaderVaryingLayout {
+  bool enabled = false;
+  std::array<uint8_t, 32> masks{};
+  std::array<std::array<uint8_t, 2>, 32> vectors{};
+  bool operator==(const ShaderVaryingLayout &rhs) const = default;
+};
+
 struct ShaderVariantVertex {
   using this_type = ShaderVariantVertex;
   ManagedInputLayout input_layout_handle;
   uint32_t gs_passthrough;
   bool rasterization_disabled;
   bool clip_distance_varyings;
+  ShaderVaryingLayout varying_layout{};
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
            gs_passthrough == rhs.gs_passthrough &&
            rasterization_disabled == rhs.rasterization_disabled &&
-           clip_distance_varyings == rhs.clip_distance_varyings;
+           clip_distance_varyings == rhs.clip_distance_varyings &&
+           varying_layout == rhs.varying_layout;
   }
 };
 
@@ -126,6 +136,7 @@ struct ShaderVariantPixel {
   std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
   std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
   bool no_minmax_filter = false;
+  ShaderVaryingLayout varying_layout{};
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -242,6 +253,8 @@ public:
     return get_shader(variant);
   }
   virtual const Sha1Digest& sha1() = 0;
+  virtual std::span<const VaryingSignatureParam> output_signature() const { return {}; }
+  virtual std::span<const VaryingSignatureParam> input_signature() const { return {}; }
   virtual void dump() = 0;
 
   virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;

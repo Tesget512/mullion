@@ -26,6 +26,7 @@ mullion_src = [
   'mullion_fence.cpp',
   'mullion_keyed_mutex.cpp',
   'mullion_workarounds.cpp',
+  'mullion_varying_layout.cpp',
 ]
 
 mullion_shaders = [
@@ -39,7 +40,7 @@ mullion_shaders_lib = metallib_generator.process(mullion_shaders_ir)
 mullion_shaders_header = hexdump_generator.process(mullion_shaders_lib)
 
 mullion_lib = static_library('mullion', mullion_src, mullion_shaders_header, mullion_version,
-  dependencies        : [ util_dep, airconv_forward_dep, winemetal_dep ],
+  dependencies        : [ util_dep, airconv_forward_dep, winemetal_dep, dxbc_parser_dep ],
   include_directories : [ mullion_include_path ],
 )
 

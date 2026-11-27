@@ -81,6 +81,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     mullion::mutex shader_mutex;
     Sha1Digest sha1_;
     ShaderReflection info_;
+    std::vector<VaryingSignatureParam> output_sig_;
+    std::vector<VaryingSignatureParam> input_sig_;
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
     // a pipeline asks for variants where it is made, and again where it is built
     mullion::mutex variants_mutex;
@@ -88,8 +90,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   public:
     // `shader_transferred`: its state, or null with the `bytecode` it is made of when first needed
     CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred, std::string_view bytecode,
-                     const Sha1Digest &hash, ShaderReflection &&info)
-        : cache(cache), shader(shader_transferred), bytecode_(bytecode), sha1_(hash), info_(std::move(info)) {}
+                     const Sha1Digest &hash, ShaderReflection &&info,
+                     std::vector<VaryingSignatureParam> &&output_sig,
+                     std::vector<VaryingSignatureParam> &&input_sig)
+        : cache(cache), shader(shader_transferred), bytecode_(bytecode), sha1_(hash), info_(std::move(info)),
+          output_sig_(std::move(output_sig)), input_sig_(std::move(input_sig)) {}
 
     ~CachedSM50Shader() {
       if (shader) {
@@ -136,6 +141,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return c.first->second.get();
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
+    std::span<const VaryingSignatureParam> output_signature() const final { return output_sig_; }
+    std::span<const VaryingSignatureParam> input_signature() const final { return input_sig_; }
 
 #ifdef MULLION_DEBUG
     void *bytecode;
@@ -253,9 +260,12 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       info = ReadShaderReflection(sm50, reflection);
       scache_.setReflection(sha1, info);
     }
+    std::vector<VaryingSignatureParam> output_sig, input_sig;
+    ParseShaderOutputSignature(pBytecode, output_sig);
+    ParseShaderInputSignature(pBytecode, input_sig);
     auto shader = std::make_unique<CachedSM50Shader>(
         this, sm50, sm50 ? std::string_view() : std::string_view((const char *)pBytecode, BytecodeLength), sha1,
-        std::move(info)
+        std::move(info), std::move(output_sig), std::move(input_sig)
     );
     {
       std::unique_lock<std::shared_mutex> lock(mutex_shares);
