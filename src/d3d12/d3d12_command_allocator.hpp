@@ -72,13 +72,19 @@ struct IndirectRays {
 // buffers (they come with Apple9): what its object stage reads, laid out as a direct draw's TessellationInputs and
 // arguments are, and the threadgroups of its draw. the resolver writes it. with stream output, `zero` is the draw of
 // its scratch's words to zero (zero_words)
-struct IndirectMeshDraw {
+struct alignas(32) IndirectMeshDraw {
   D3D12_INDEX_BUFFER_VIEW view;
-  alignas(16) uint32_t control_points;
-  alignas(16) uint32_t arguments[sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) / sizeof(uint32_t)];
+  alignas(32) uint32_t control_points;
+  alignas(32) uint32_t arguments[sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) / sizeof(uint32_t)];
   uint32_t threadgroups[3];
   uint32_t zero[sizeof(D3D12_DRAW_ARGUMENTS) / sizeof(uint32_t)];
 };
+static_assert(offsetof(IndirectMeshDraw, view) == 0);
+static_assert(offsetof(IndirectMeshDraw, control_points) == 32);
+static_assert(offsetof(IndirectMeshDraw, arguments) == 64);
+static_assert(offsetof(IndirectMeshDraw, threadgroups) == 84);
+static_assert(offsetof(IndirectMeshDraw, zero) == 96);
+static_assert(sizeof(IndirectMeshDraw) == 128 && alignof(IndirectMeshDraw) == 32);
 
 struct IndirectRenderCommandData {
   uint64_t cmd_buf;

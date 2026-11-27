@@ -76,11 +76,13 @@ struct d3d12_index_buffer_view {
 // IndirectMeshDraw
 struct mullion_indirect_mesh_draw {
   d3d12_index_buffer_view view;
+  uint padding0[4];
   uint control_points;
-  uint padding[3];
+  uint padding1[7];
   uint arguments[5];
   packed_uint3 threadgroups;
   uint zero[4];
+  uint padding2[4];
 };
 
 struct mullion_vertex_buffer {
