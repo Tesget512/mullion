@@ -728,6 +728,9 @@ llvm::Error convert_dxbc_pixel_shader(
     if (sample >= defined)
       coverage = func_signature.DefineInput(air::InputInputCoverage{});
   }
+  uint32_t stats_coverage = coverage;
+  if (statistics && stats_coverage == ~0u)
+    stats_coverage = func_signature.DefineInput(air::InputInputCoverage{});
   // D3D tests clip distances at each sample and never cuts the primitive (D3D11.3 15.4.1); Metal cuts it, and runs a
   // pixel on the cut once for each piece. a pipeline whose runs are seen gives the distances here as varyings
   uint32_t clips = pso_data ? pso_data->clip_distances : 0, input_coverage = ~0u;
@@ -1110,12 +1113,55 @@ llvm::Error convert_dxbc_pixel_shader(
     coarse->Enter(function, builder, air, resource_map);
   if (statistics) {
     // D3D11.3 20.4.7 counts executions even when an output depth fails the test.
+    // Reduce across active non-helper lanes in the SIMD-group so each wave emits one 32-bit atomic (plus rare carry).
+    llvm::Value *live = counts;
+    if (stats_coverage != ~0u)
+      live = builder.CreateAnd(live, builder.CreateICmpNE(function->getArg(stats_coverage), builder.getInt32(0)));
+    auto stats_live_bb = llvm::BasicBlock::Create(context, "stats_live", function, epilogue_bb);
+    auto stats_atomic_bb = llvm::BasicBlock::Create(context, "stats_atomic", function, epilogue_bb);
+    auto stats_carry_bb = llvm::BasicBlock::Create(context, "stats_carry", function, epilogue_bb);
+    auto stats_done_bb = llvm::BasicBlock::Create(context, "stats_done", function, epilogue_bb);
+    builder.CreateCondBr(live, stats_live_bb, stats_done_bb);
+
+    builder.SetInsertPoint(stats_live_bb);
+    auto convergent = llvm::AttributeList::get(
+        context, {{~0U, llvm::Attribute::get(context, llvm::Attribute::Convergent)},
+                  {~0U, llvm::Attribute::get(context, llvm::Attribute::NoUnwind)},
+                  {~0U, llvm::Attribute::get(context, llvm::Attribute::WillReturn)}}
+    );
+    auto ballot_fn = module.getOrInsertFunction(
+        "air.simd_ballot.i64",
+        llvm::FunctionType::get(builder.getInt64Ty(), {builder.getInt1Ty()}, false),
+        convergent
+    );
+    auto mask = builder.CreateCall(ballot_fn, {builder.getTrue()});
+    auto lo = builder.CreateTrunc(mask, types._int);
+    auto hi = builder.CreateTrunc(builder.CreateLShr(mask, builder.getInt64(32)), types._int);
+    auto wave_sum = builder.CreateAdd(
+        air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, lo),
+        air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, hi)
+    );
+    auto first_fn = module.getOrInsertFunction(
+        "air.simd_is_first",
+        llvm::FunctionType::get(builder.getInt1Ty(), {}, false),
+        convergent
+    );
+    auto is_first = builder.CreateCall(first_fn, {});
+    builder.CreateCondBr(is_first, stats_atomic_bb, stats_done_bb);
+
+    builder.SetInsertPoint(stats_atomic_bb);
     auto counter = function->getArg(*statistics);
-    auto low = air.CreateAtomicRMW(llvm::AtomicRMWInst::Add, counter, builder.CreateZExt(counts, builder.getInt32Ty()));
+    auto low = air.CreateAtomicRMW(llvm::AtomicRMWInst::Add, counter, wave_sum);
+    auto carry = builder.CreateICmpUGT(low, builder.CreateSub(builder.getInt32(UINT32_MAX), wave_sum));
+    builder.CreateCondBr(carry, stats_carry_bb, stats_done_bb);
+
+    builder.SetInsertPoint(stats_carry_bb);
     air.CreateAtomicRMW(
-        llvm::AtomicRMWInst::Add, builder.CreateConstGEP1_32(builder.getInt32Ty(), counter, 1),
-        builder.CreateZExt(builder.CreateAnd(counts, builder.CreateICmpEQ(low, builder.getInt32(UINT32_MAX))),
-                           builder.getInt32Ty()));
+        llvm::AtomicRMWInst::Add, builder.CreateConstGEP1_32(builder.getInt32Ty(), counter, 1), builder.getInt32(1)
+    );
+    builder.CreateBr(stats_done_bb);
+
+    builder.SetInsertPoint(stats_done_bb);
   }
 
   resource_map.input.ptr_int4 =

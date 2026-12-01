@@ -536,7 +536,7 @@ Converter::LoadBuffer(const AtomicDstOperandUAV &DstOp) {
 
   return llvm::Optional<AtomicBufferResourceHandle>(
       {descriptor->Pointer, descriptor->Metadata, descriptor->StructureStride, DstOp.mask,
-       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->Bounded}
+       descriptor->GlobalCoherent && SupportsBufferCoherency(), descriptor->Bounded}
   );
 }
 
@@ -4237,8 +4237,13 @@ Converter::SupportsMemoryCoherency() const {
 }
 
 bool
+Converter::SupportsBufferCoherency() const {
+  return ctx.metal_version >= SM50_SHADER_METAL_310;
+}
+
+bool
 Converter::SupportsNonExecutionBarrier() const {
-  return ctx.metal_version >= SM50_SHADER_METAL_320;
+  return ctx.metal_version >= SM50_SHADER_METAL_310;
 }
 
 bool

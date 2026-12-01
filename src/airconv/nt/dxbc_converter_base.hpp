@@ -651,7 +651,7 @@ public:
   MakeBufferHandle(const BufferDescriptor &Descriptor, Swizzle Swizzle) {
     return {
         Descriptor.Pointer, Descriptor.Metadata, Descriptor.StructureStride, Swizzle,
-        Descriptor.GlobalCoherent && SupportsMemoryCoherency(), Descriptor.Bounded
+        Descriptor.GlobalCoherent && SupportsBufferCoherency(), Descriptor.Bounded
     };
   }
 
@@ -810,6 +810,7 @@ public:
   }
 
   bool SupportsMemoryCoherency() const;
+  bool SupportsBufferCoherency() const;
   bool SupportsNonExecutionBarrier() const;
   // whether the shader's group syncs also make globallycoherent memory visible to the whole GPU
   bool CoherentGroupSync() const;

@@ -93,6 +93,7 @@ struct mullion_vertex_buffer {
 
 struct mullion_draw_statistics {
   ulong pixels, primitives, vertices;
+  ulong gs_invocations, gs_primitives, rasterized, gs_inputs;
 };
 
 struct mullion_render_command_data {
@@ -388,13 +389,13 @@ public:
     ByteStride = pDesc->ByteStride;
     UpdateIndexBuffer = ib_index != ~0u;
 
-    // an indexed signature's resolver is this, then what it does once all its threads have (below)
-    if (indexed)
-      source << "static void resolve_command(uint x, device mullion_render_command_data &command_data) {\n";
+    // render resolvers share a threadgroup-reduced wrapper for statistics and (when indexed) per-threadgroup extras completion
+    if (!is_compute)
+      source << "static void resolve_command(uint x, device mullion_render_command_data &command_data, "
+                "thread ulong &stat_v, thread ulong &stat_p) {\n";
     else
-      source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, device "
-             << (is_compute ? "mullion_compute_command_data" : "mullion_render_command_data")
-             << " &command_data [[buffer(30)]]) {\n";
+      source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, "
+                "device mullion_compute_command_data &command_data [[buffer(30)]]) {\n";
     // each thread resolves one command
     source << "ulong i = x;\n";
     source << "uint count = command_data.max_count_buffer ? "
@@ -407,11 +408,6 @@ public:
     source << "if (i >= command_data.max_count) return;\n";
     if (is_compute && !rays)
       source << "if (command_data.statistics) command_data.statistics[i] = 0;\n";
-    if (!is_compute)
-      source << "if (command_data.statistics && !command_data.statistics_cuts) {\n"
-                "command_data.statistics[i] = {};\n"
-                "if (!i) *command_data.pixel_statistics = {};\n"
-                "}\n";
     if (!rays)
       source << (is_compute ? "if (i >= count && !command_data.dispatches) return;\n"
                               : "if (i >= count && !command_data.draws) return;\n");
@@ -492,8 +488,8 @@ public:
              << ".instance_count;\n"
                 "ulong first = command_data.statistics_first, step = command_data.statistics_step;\n"
                 "ulong primitives = vertices >= first ? (vertices - first) / step + 1 : 0;\n";
-      source << "command_data.statistics[i].vertices = vertices * instances;\n"
-                "command_data.statistics[i].primitives = primitives * instances;\n}\n";
+      source << "stat_v = vertices * instances;\n"
+                "stat_p = primitives * instances;\n}\n";
     };
 
     for (unsigned i = 0; i < pDesc->NumArgumentDescs; i++) {
@@ -676,20 +672,43 @@ public:
     // draws and the extras after them. the last thread to finish reads the claims, and leaves both counts at zero for
     // the next execution. a device fence orders each thread's claim before its finishing, and the claims before the
     // last thread's reading of them. the threads past the count write no command, so none races an extra
-    if (indexed)
+    if (!is_compute) {
       source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, "
-                "[[threads_per_grid]] uint threads, device mullion_render_command_data &command_data [[buffer(30)]]) {\n"
-                "resolve_command(x, command_data);\n"
-                "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
-                "if (atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_done), 1, "
-                "memory_order_relaxed) != threads - 1) return;\n"
-                "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
-                "uint claimed = atomic_exchange_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_claimed), "
-                "0, memory_order_relaxed);\n"
-                "atomic_store_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_done), 0, "
-                "memory_order_relaxed);\n"
-                "uint count = command_data.max_count_buffer ? command_data.max_count_buffer[0] : command_data.max_count;\n"
-                "command_data.execution_range = uint2(0, min(count, uint(command_data.max_count)) + claimed);\n}\n";
+                "[[thread_index_in_threadgroup]] uint lid, [[threadgroup_position_in_grid]] uint gid, "
+                "[[threads_per_threadgroup]] uint tg_size, [[threadgroups_per_grid]] uint num_groups, "
+                "device mullion_render_command_data &command_data [[buffer(30)]]) {\n"
+                "threadgroup ulong tg_v[256];\n"
+                "threadgroup ulong tg_p[256];\n"
+                "ulong stat_v = 0, stat_p = 0;\n"
+                "resolve_command(x, command_data, stat_v, stat_p);\n"
+                "if (command_data.statistics && !command_data.statistics_cuts) {\n"
+                "tg_v[lid] = stat_v;\n"
+                "tg_p[lid] = stat_p;\n"
+                "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                "for (uint s = tg_size >> 1; s > 0; s >>= 1) {\n"
+                "if (lid < s) { tg_v[lid] += tg_v[lid + s]; tg_p[lid] += tg_p[lid + s]; }\n"
+                "threadgroup_barrier(mem_flags::mem_threadgroup);\n}\n"
+                "if (lid == 0) {\n"
+                "command_data.statistics[gid] = {};\n"
+                "command_data.statistics[gid].vertices = tg_v[0];\n"
+                "command_data.statistics[gid].primitives = tg_p[0];\n"
+                "if (gid == 0) *command_data.pixel_statistics = {};\n"
+                "}\n}\n";
+      if (indexed)
+        source << "threadgroup_barrier(mem_flags::mem_device);\n"
+                  "if (lid != 0) return;\n"
+                  "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
+                  "if (atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_done), 1, "
+                  "memory_order_relaxed) != num_groups - 1) return;\n"
+                  "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
+                  "uint claimed = atomic_exchange_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_claimed), "
+                  "0, memory_order_relaxed);\n"
+                  "atomic_store_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_done), 0, "
+                  "memory_order_relaxed);\n"
+                  "uint count = command_data.max_count_buffer ? command_data.max_count_buffer[0] : command_data.max_count;\n"
+                  "command_data.execution_range = uint2(0, min(count, uint(command_data.max_count)) + claimed);\n";
+      source << "}\n";
+    }
     if (indexed) {
       source << "[[kernel]] void count_indirect_strips(device mullion_render_command_data &data [[buffer(30)]],\n"
                 "uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],\n"

@@ -751,10 +751,13 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
 
   // the signature's resolver writes the commands in a compute pass before the render pass, which then runs them: a
   // pass that ran what one of its own draws was still writing ran half-written commands now and then
+  uint32_t tg_size = IndirectResolverThreadgroupSize(pCmdSig->render_resolver);
+  uint32_t num_groups = uint32_t((std::max<size_t>(MaxCount, 1) + tg_size - 1) / tg_size);
+
   auto &cmd_setpso_res = EncodeBeforeRender<wmtcmd_compute_setpso>();
   cmd_setpso_res.type = WMTComputeCommandSetPSO;
   cmd_setpso_res.pso = pCmdSig->render_resolver;
-  cmd_setpso_res.threadgroup_size = {pCmdSig->render_resolver.maxTotalThreadsPerThreadgroup(), 1, 1};
+  cmd_setpso_res.threadgroup_size = {tg_size, 1, 1};
 
   auto &cmd_argbuf_res = EncodeBeforeRender<wmtcmd_compute_setbuffer>();
   cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
@@ -781,12 +784,12 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     auto &restore = EncodeBeforeRender<wmtcmd_compute_setpso>();
     restore.type = WMTComputeCommandSetPSO;
     restore.pso = pCmdSig->render_resolver;
-    restore.threadgroup_size = {pCmdSig->render_resolver.maxTotalThreadsPerThreadgroup(), 1, 1};
+    restore.threadgroup_size = {tg_size, 1, 1};
   }
 
   auto &cmd_dispatch_res = EncodeBeforeRender<wmtcmd_compute_dispatch>();
-  cmd_dispatch_res.type = WMTComputeCommandDispatchThreads;
-  cmd_dispatch_res.size = {std::max<size_t>(MaxCount, 1), 1, 1};
+  cmd_dispatch_res.type = WMTComputeCommandDispatch;
+  cmd_dispatch_res.size = {num_groups, 1, 1};
 
   if (draws)
     return data;

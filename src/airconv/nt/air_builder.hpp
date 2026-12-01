@@ -316,8 +316,8 @@ public:
     return CreateConvertToInteger(Val, Signedness::Unsigned);
   }
 
-  CallInst *CreateDeviceCoherentLoad(Type *Ty, Value *Ptr);
-  CallInst *CreateDeviceCoherentStore(Value *Val, Value *Ptr);
+  Value *CreateDeviceCoherentLoad(Type *Ty, Value *Ptr);
+  Instruction *CreateDeviceCoherentStore(Value *Val, Value *Ptr);
   // while set, what the shader would write to resources is not built, and its atomics leave memory as they find it:
   // a stream output draw's first pass runs the shader for its counts alone
   bool DiscardWrites = false;
@@ -664,6 +664,8 @@ protected:
   // calls `Fn` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);
 
+  // whether the module is AIR 2.7 (Metal 3.2) or later
+  bool IsAIR27();
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();
   // a read's or a texture atomic's offset after its position and array index, 0, where the module's AIR takes one

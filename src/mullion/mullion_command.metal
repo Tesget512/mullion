@@ -1033,6 +1033,7 @@ struct PredicatedStatistics {
 
 struct DrawStatisticsSlot {
   device const PipelineStatisticsResult *count;
+  ulong length;
 };
 
 [[kernel]] void sum_pipeline_statistics(constant PipelineStatisticsSum *sums [[buffer(0)]],
@@ -1040,36 +1041,58 @@ struct DrawStatisticsSlot {
                                         device ulong *results [[buffer(2)]],
                                         constant PredicatedStatistics *predicated [[buffer(3)]],
                                         constant DrawStatisticsSlot *draws [[buffer(4)]],
-                                        uint i [[thread_position_in_grid]]) {
-  constant PipelineStatisticsSum &sum = sums[i];
+                                        uint gid [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_threadgroup]],
+                                        uint lanes [[threads_per_threadgroup]]) {
+  constant PipelineStatisticsSum &sum = sums[gid];
   device ulong *result = results + ulong(sum.query) * sum.size;
-  for (uint k = 0; k < sum.size; k++)
-    result[k] = sum.counts[k];
-  for (uint k = sum.first_draw; k < sum.first_draw + sum.draw_count; k++) {
-    result[7] += draws[k].count->pixels;
-    result[1] += draws[k].count->primitives;
+  ulong acc[14] = {0};
+  auto add_draw = [&](device const PipelineStatisticsResult &d) {
+    acc[7] += d.pixels;
+    acc[1] += d.primitives;
     // a geometry shader's primitives reach the rasterizer in place of its inputs
-    ulong clipped = draws[k].count->primitives + draws[k].count->rasterized - draws[k].count->gs_inputs;
-    result[5] += clipped;
-    result[6] += clipped;
-    result[3] += draws[k].count->gs_invocations;
-    result[4] += draws[k].count->gs_primitives;
-    result[0] += draws[k].count->vertices;
-    result[2] += draws[k].count->vertices;
+    ulong clipped = d.primitives + d.rasterized - d.gs_inputs;
+    acc[5] += clipped;
+    acc[6] += clipped;
+    acc[3] += d.gs_invocations;
+    acc[4] += d.gs_primitives;
+    acc[0] += d.vertices;
+    acc[2] += d.vertices;
+  };
+  for (uint k = sum.first_draw; k < sum.first_draw + sum.draw_count; k++) {
+    ulong len = draws[k].length;
+    if (len > 1) {
+      for (ulong c = lane; c < len; c += lanes)
+        add_draw(draws[k].count[c]);
+    } else if (len == 1 && (k - sum.first_draw) % lanes == lane) {
+      add_draw(draws[k].count[0]);
+    }
   }
   for (uint k = sum.first_dispatch; k < sum.first_dispatch + sum.dispatch_count; k++)
-    for (ulong c = 0; c < dispatches[k].length; c++)
-      result[10] += dispatches[k].counts[c];
-  for (uint k = sum.first_predicated; k < sum.first_predicated + sum.predicated_count; k++) {
+    for (ulong c = lane; c < dispatches[k].length; c += lanes)
+      acc[10] += dispatches[k].counts[c];
+  for (uint k = sum.first_predicated + lane; k < sum.first_predicated + sum.predicated_count; k += lanes) {
     constant PredicatedStatistics &count = predicated[k];
     if (*count.skips)
       continue;
-    result[0] += count.vertices;
-    result[1] += count.primitives;
-    result[2] += count.vertices;
-    result[5] += count.primitives;
-    result[6] += count.primitives;
-    result[10] += count.threads;
+    acc[0] += count.vertices;
+    acc[1] += count.primitives;
+    acc[2] += count.vertices;
+    acc[5] += count.primitives;
+    acc[6] += count.primitives;
+    acc[10] += count.threads;
+  }
+  threadgroup ulong scratch[256];
+  for (uint idx = 0; idx < 14; idx++) {
+    scratch[lane] = acc[idx];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = lanes >> 1; s > 0; s >>= 1) {
+      if (lane < s)
+        scratch[lane] += scratch[lane + s];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane == 0 && idx < sum.size)
+      result[idx] = sum.counts[idx] + scratch[0];
   }
 }
 

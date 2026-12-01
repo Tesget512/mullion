@@ -209,6 +209,20 @@ VertexShaderVaryings(const D3D12_SHADER_BYTECODE &VS) {
   return 4 * std::popcount(registers);
 }
 
+static bool
+VertexShaderHasPosition(const D3D12_SHADER_BYTECODE &VS) {
+  using namespace microsoft;
+  CSignatureParser parser;
+  if (!VS.pShaderBytecode || FAILED(DXBCGetOutputSignature(VS.pShaderBytecode, &parser)))
+    return true;
+  const D3D11_SIGNATURE_PARAMETER *parameters;
+  uint32_t count = parser.GetParameters(&parameters);
+  for (uint32_t i = 0; i < count; i++)
+    if (parameters[i].SystemValue == D3D10_SB_NAME_POSITION)
+      return true;
+  return false;
+}
+
 HRESULT
 ExtractMTLInputLayoutElements(
     MTLD3D12Device *device, const void *pShaderBytecodeWithInputSignature,
@@ -1715,7 +1729,8 @@ public:
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     bool mesh = tessellation || geometry_shader || mesh_shader;
-    const bool project_varyings = !mesh && pixel_shader;
+    const bool vs_has_position = mesh_shader ? true : VertexShaderHasPosition(pDesc->VS);
+    const bool project_varyings = !mesh && pixel_shader && vs_has_position;
     // a vertex shader's triangles at one raster sample, which Metal rasterizes at the pixel's center: the mesh stage
     // passes on the hull of the pixels each touches, and the pixel shader tests none of them (and so discards
     // none, which keeps Metal's hidden surface removal). a pixel shader that reads its inputs at each vertex needs the
@@ -2060,6 +2075,13 @@ public:
         device_->Defer(deferred, library_key);
       }
     } else if (!tessellation) {
+      if (!vs_has_position) {
+        clip_data.RasterizationDisabled = true;
+        info.rasterization_enabled = false;
+        info.alpha_to_coverage_enabled = false;
+        pixel_shader = false;
+        ps_func = {};
+      }
       varying_layout.next = &clip_data;
       data_ia_layout.next = project_varyings ? static_cast<void *>(&varying_layout) : &clip_data;
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;

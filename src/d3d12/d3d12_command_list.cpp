@@ -446,7 +446,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<IndirectInvocations> indirect_dispatches_;
   std::vector<PredicatedStatistics> predicated_statistics_;
-  std::vector<uint64_t> draw_statistics_;
+  struct DrawStatisticsSpan {
+    uint64_t count, length;
+  };
+  std::vector<DrawStatisticsSpan> draw_statistics_;
 
   // the primitives `vertices` vertices of the current topology make
   uint64_t
@@ -509,7 +512,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
                                 sizeof(PipelineStatisticsResult));
     draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
-    draw_statistics_.push_back(draw.result);
+    draw_statistics_.push_back({draw.result, 1});
     auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
     if (allocator_->records_)
       allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
@@ -737,8 +740,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
         "predicated statistics"
     );
     auto draws =
-        upload(draw_statistics_.data(), draw_statistics_.size() * sizeof(uint64_t), "draw statistics addresses");
+        upload(draw_statistics_.data(), draw_statistics_.size() * sizeof(DrawStatisticsSpan), "draw statistics addresses");
     std::stable_sort(statistics_sums_.begin(), statistics_sums_.end(), [](auto &x, auto &y) { return x.first < y.first; });
+    uint32_t sum_threads = IndirectResolverThreadgroupSize(device_->pipeline_statistics_sum);
     for (auto first = statistics_sums_.begin(); first != statistics_sums_.end();) {
       auto last = std::find_if(first, statistics_sums_.end(), [&](auto &x) { return x.first != first->first; });
       std::vector<StatisticsSum> sums;
@@ -747,7 +751,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
       cmd_setpso.type = WMTComputeCommandSetPSO;
       cmd_setpso.pso = device_->pipeline_statistics_sum;
-      cmd_setpso.threadgroup_size = {1, 1, 1};
+      cmd_setpso.threadgroup_size = {sum_threads, 1, 1};
       const std::pair<obj_handle_t, uint64_t> buffers[] = {
           {allocator_->gpu_heap_buffer_, upload(sums.data(), sums.size() * sizeof(StatisticsSum), "statistics sums")},
           {allocator_->gpu_heap_buffer_, dispatches},
@@ -4387,23 +4391,25 @@ public:
       return;
     }
 
+    bool statistics_cuts = false;
+    if (!active_statistics_.empty() && MaxCommandCount && sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
+      auto [first, step] = get_primitive_vertex_count(topology_);
+      statistics_cuts = step != first && pso_graphics_->strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+    }
     uint64_t statistics = 0, pixel_statistics = 0;
     if (!active_statistics_.empty() && MaxCommandCount) {
-      auto size = (uint64_t(MaxCommandCount) + 1) * sizeof(PipelineStatisticsResult);
+      uint32_t tg_size = IndirectResolverThreadgroupSize(sig->render_resolver);
+      uint64_t num_groups = (uint64_t(MaxCommandCount) + tg_size - 1) / tg_size;
+      uint64_t stat_count = statistics_cuts ? uint64_t(MaxCommandCount) : num_groups;
+      auto size = (stat_count + 1) * sizeof(PipelineStatisticsResult);
       auto [mapped, offset] = allocator_->AllocateGPUHeap(size, alignof(PipelineStatisticsResult));
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, size, "indirect draw statistics", 0, size);
       statistics = allocator_->gpu_heap_buffer_address_ + offset;
-      pixel_statistics = statistics + uint64_t(MaxCommandCount) * sizeof(PipelineStatisticsResult);
-      for (uint64_t i = 0; i <= MaxCommandCount; i++)
-        draw_statistics_.push_back(statistics + i * sizeof(PipelineStatisticsResult));
+      pixel_statistics = statistics + stat_count * sizeof(PipelineStatisticsResult);
+      draw_statistics_.push_back({statistics, stat_count + 1});
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, pixel_statistics - allocator_->gpu_heap_buffer_address_,
                    SM50_BINDING_INDEX_PIPELINE_STATISTICS);
-    }
-    bool statistics_cuts = false;
-    if (statistics && sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
-      auto [first, step] = get_primitive_vertex_count(topology_);
-      statistics_cuts = step != first && pso_graphics_->strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
     }
     // a count buffer and predication change the count on the GPU, and an indexed signature's extras add to it
     bool runs_max_count =

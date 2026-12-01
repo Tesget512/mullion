@@ -162,6 +162,15 @@ static_assert(
 
 constexpr unsigned kIndexedCommands = 4;
 
+// Threadgroup width for indirect render command resolvers and pipeline statistics summation (must be power of 2 <= 256).
+constexpr uint32_t kIndirectResolverThreads = 256;
+
+inline uint32_t
+IndirectResolverThreadgroupSize(WMT::ComputePipelineState pso) {
+  uint32_t max_threads = pso ? uint32_t(pso.maxTotalThreadsPerThreadgroup()) : kIndirectResolverThreads;
+  return std::max<uint32_t>(std::bit_floor(std::min(kIndirectResolverThreads, max_threads)), 1u);
+}
+
 // the most commands of an ExecuteIndirect that the list draws one by one where their arguments are: more of them go
 // into an indirect command buffer, which Metal runs with one call
 constexpr unsigned kIndirectDrawsInPlace = 24;

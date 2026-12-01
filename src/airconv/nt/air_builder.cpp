@@ -115,6 +115,17 @@ AIRBuilder::CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRe
 // refuses a module of 2.8 whose reads and texture atomics have the earlier arguments, and Metal's shader validation
 // crashes compiling one such read in a function that takes the texture
 bool
+AIRBuilder::IsAIR27() {
+  auto Version = getModule()->getNamedMetadata("air.version");
+  if (!Version || !Version->getNumOperands())
+    return false;
+  auto Part = [&](unsigned i) {
+    return mdconst::extract<ConstantInt>(Version->getOperand(0)->getOperand(i))->getZExtValue();
+  };
+  return std::pair(Part(0), Part(1)) >= std::pair<uint64_t, uint64_t>(2, 7);
+}
+
+bool
 AIRBuilder::IsAIR28() {
   auto Version = getModule()->getNamedMetadata("air.version");
   if (!Version || !Version->getNumOperands())
@@ -1576,7 +1587,7 @@ AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
   return builder.CreateSelect(builder.CreateFCmpUNO(Val, Val), Constant::getNullValue(TyDst), Converted);
 }
 
-CallInst *
+Value *
 AIRBuilder::CreateDeviceCoherentLoad(Type *Ty, Value *Ptr) {
   auto &Context = getContext();
   // a coherent load may give a word as it was before another threadgroup's store for the rest of a dispatch, also
@@ -1591,6 +1602,20 @@ AIRBuilder::CreateDeviceCoherentLoad(Type *Ty, Value *Ptr) {
         ),
         {Ptr, getInt(0), getInt(uint32_t(ThreadScope::Device)), getBool(true)}
     );
+  if (Ty->isFloatTy()) {
+    auto IntPtrTy = getIntTy()->getPointerTo(Ptr->getType()->getPointerAddressSpace());
+    auto IntPtr = builder.CreateBitCast(Ptr, IntPtrTy);
+    auto Call = builder.CreateCall(
+        getModule()->getOrInsertFunction(
+            "air.atomic.global.load.i32",
+            FunctionType::get(getIntTy(), {IntPtrTy, getIntTy(), getIntTy(), getBoolTy()}, false)
+        ),
+        {IntPtr, getInt(0), getInt(uint32_t(ThreadScope::Device)), getBool(true)}
+    );
+    return builder.CreateBitCast(Call, Ty);
+  }
+  if (!IsAIR27())
+    return builder.CreateLoad(Ty, Ptr);
   auto Attrs = AttributeList::get(
       Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
                 {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
@@ -1613,7 +1638,7 @@ AIRBuilder::CreateDeviceCoherentLoad(Type *Ty, Value *Ptr) {
   return builder.CreateCall(Fn, {Ptr});
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateDeviceCoherentStore(Value *Val, Value *Ptr) {
   if (DiscardWrites)
     return nullptr;
@@ -1629,6 +1654,22 @@ AIRBuilder::CreateDeviceCoherentStore(Value *Val, Value *Ptr) {
         ),
         {Ptr, Val, getInt(0), getInt(uint32_t(ThreadScope::Device)), getBool(true)}
     );
+  if (Val->getType()->isFloatTy()) {
+    auto IntPtrTy = getIntTy()->getPointerTo(Ptr->getType()->getPointerAddressSpace());
+    auto IntPtr = builder.CreateBitCast(Ptr, IntPtrTy);
+    auto IntVal = builder.CreateBitCast(Val, getIntTy());
+    return builder.CreateCall(
+        getModule()->getOrInsertFunction(
+            "air.atomic.global.store.i32",
+            FunctionType::get(
+                getVoidTy(), {IntPtrTy, getIntTy(), getIntTy(), getIntTy(), getBoolTy()}, false
+            )
+        ),
+        {IntPtr, IntVal, getInt(0), getInt(uint32_t(ThreadScope::Device)), getBool(true)}
+    );
+  }
+  if (!IsAIR27())
+    return builder.CreateStore(Val, Ptr);
   auto Attrs = AttributeList::get(
       Context, {{2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
                 {2U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
