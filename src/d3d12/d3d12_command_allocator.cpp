@@ -531,29 +531,46 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   return data;
 }
 
-// an indirect command buffer of the kind `info` describes, for `count` commands: a pooled one of the same kind and
-// size when the allocator or else the device has one, else a new one, of the next power of two in size so that others
-// fit it. both leave its GPU resource ID in `info`; the lists keep it until the allocator is reset
+static uint64_t
+IndirectCommandBufferCapacity(uint64_t count) {
+  count = std::max<uint64_t>(count, 1);
+  if (count <= 4096)
+    return std::bit_ceil(count);
+  constexpr uint64_t kGranularity = 4096;
+  return (count + kGranularity - 1) & ~(kGranularity - 1);
+}
+
+// an indirect command buffer of the kind `info` describes, for `count` commands: a pooled best-fit buffer of the same
+// kind and options when the allocator or device has one, else a new one rounded to a bounded granularity so large
+// counts avoid doubling VRAM footprints. both leave its GPU resource ID in `info` until reset
 WMT::IndirectCommandBuffer
 MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options) {
-  uint64_t capacity = std::bit_ceil(std::max<uint64_t>(count, 1));
+  uint64_t capacity = IndirectCommandBufferCapacity(count);
+  uint64_t max_capacity = capacity + std::max<uint64_t>(capacity >> 2, 4096);
   WMTIndirectCommandBufferInfo kind = info;
   kind.padding_bits = 0;
   kind.padding = 0;
   kind.gpu_resource_id = 0;
   uint64_t key = std::hash<std::string_view>{}(std::string_view(reinterpret_cast<const char *>(&kind), sizeof(kind)));
-  key ^= (capacity * 0x9e3779b97f4a7c15ull) ^ (uint64_t(options) << 56);
+  key ^= (uint64_t(options) << 56);
   PooledICB entry;
   bool pooled = false;
-  for (auto [it, end] = icb_pool_.equal_range(key); it != end; ++it)
-    if (it->second.Is(key, kind, capacity, options)) {
-      entry = std::move(it->second);
-      icb_pool_.erase(it);
-      pooled = true;
-      break;
+  auto [range_begin, range_end] = icb_pool_.equal_range(key);
+  auto best = range_end;
+  for (auto it = range_begin; it != range_end; ++it) {
+    if (it->second.MatchesKind(key, kind, options) && it->second.capacity >= capacity &&
+        it->second.capacity <= max_capacity) {
+      if (best == range_end || it->second.capacity < best->second.capacity)
+        best = it;
     }
+  }
+  if (best != range_end) {
+    entry = std::move(best->second);
+    icb_pool_.erase(best);
+    pooled = true;
+  }
   if (!pooled)
-    pooled = device_->indirect_command_buffers.Take(key, kind, capacity, options, entry);
+    pooled = device_->indirect_command_buffers.Take(key, kind, capacity, max_capacity, options, entry);
   if (!pooled) {
     entry.icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, capacity, options);
     entry.gpu_resource_id = info.gpu_resource_id;
@@ -573,7 +590,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(
     MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount,
     const std::function<void()> &split_pass
 ) {
-  WMTIndirectCommandBufferInfo info;
+  WMTIndirectCommandBufferInfo info{};
   info.inherit_buffers = !pCmdSig->UpdateRootArguments;
   info.inherit_pso = 1;
   info.inherit_cull_mode = 0;
@@ -643,7 +660,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   // for a tessellated, geometry or mesh command (`tessellation`) the resolver leaves an IndirectMeshDraw, and the
   // caller draws each: mesh commands in indirect command buffers come only with Apple9 GPUs, and one way serves all
   bool draws = tessellation;
-  WMTIndirectCommandBufferInfo info;
+  WMTIndirectCommandBufferInfo info{};
   info.inherit_buffers = !(pCmdSig->UpdateVertexBuffers || pCmdSig->UpdateIndexBuffer || pCmdSig->UpdateRootArguments);
   info.inherit_pso = 1;
   info.inherit_cull_mode = 1;

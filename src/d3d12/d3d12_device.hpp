@@ -851,23 +851,29 @@ public:
       uint64_t capacity;
       WMTResourceOptions options;
       bool
-      Is(uint64_t key_, const WMTIndirectCommandBufferInfo &kind_, uint64_t capacity_, WMTResourceOptions options_) const {
-        return key == key_ && capacity == capacity_ && options == options_ && !memcmp(&kind, &kind_, sizeof(kind));
+      MatchesKind(uint64_t key_, const WMTIndirectCommandBufferInfo &kind_, WMTResourceOptions options_) const {
+        return key == key_ && options == options_ && !memcmp(&kind, &kind_, sizeof(kind));
       }
     };
-    static constexpr uint64_t kCommands = 1 << 18;
+    static constexpr uint64_t kCommands = 1 << 21;
 
     bool
-    Take(uint64_t key, const WMTIndirectCommandBufferInfo &kind, uint64_t capacity, WMTResourceOptions options,
-         Pooled &out) {
+    Take(uint64_t key, const WMTIndirectCommandBufferInfo &kind, uint64_t min_capacity, uint64_t max_capacity,
+         WMTResourceOptions options, Pooled &out) {
       std::lock_guard lock(mutex);
-      for (auto it = entries.begin(); it != entries.end(); ++it)
-        if (it->Is(key, kind, capacity, options)) {
-          out = std::move(*it);
-          commands -= out.capacity;
-          entries.erase(it);
-          return true;
+      auto best = entries.end();
+      for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->MatchesKind(key, kind, options) && it->capacity >= min_capacity && it->capacity <= max_capacity) {
+          if (best == entries.end() || it->capacity < best->capacity)
+            best = it;
         }
+      }
+      if (best != entries.end()) {
+        out = std::move(*best);
+        commands -= out.capacity;
+        entries.erase(best);
+        return true;
+      }
       return false;
     }
     void
