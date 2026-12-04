@@ -381,6 +381,14 @@ is_dx_op(const Value *value) {
   return call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("dx.op.");
 }
 
+// Operations whose results or control flow depend on the lanes that share a hardware wave. Group barriers and quads
+// are scoped below the wave, so a [WaveSize] declaration that reaches only them has no cross-lane semantics to enforce.
+bool
+is_wave_op(uint32_t op) {
+  return (op >= WaveIsFirstLane && op <= WavePrefixOp) || op == WaveAllBitCount || op == WavePrefixBitCount ||
+         op == WaveMatch || op == WaveMultiPrefixOp || op == WaveMultiPrefixBitCount || op == IsHelperLane;
+}
+
 // the 64-bit atomics split64 does, as the op on 32-bit halves: a subtract is an add of the negated value
 std::optional<AtomicRMWInst::BinOp>
 split_kind(AtomicRMWInst::BinOp op) {
@@ -1437,12 +1445,6 @@ convert_dxil(
     SM50ShaderInternal *shader, context &ctx, const std::string &function, llvm::BasicBlock *epilogue,
     std::unique_ptr<llvm::Module> linked, ShaderInfo *linked_info
 ) {
-  // a required wave size runs only on a GPU whose SIMD groups have it (SM 6.6)
-  auto wave_size = shader->shader_info.wave_size;
-  if (wave_size && ctx.simd_width && wave_size != ctx.simd_width)
-    return make_error<UnsupportedFeature>(
-        std::format("the shader needs waves of {} lanes, and this GPU's have {}", wave_size, ctx.simd_width)
-    );
   auto module = linked ? Expected<std::unique_ptr<Module>>(std::move(linked)) : parse(shader->dxil, ctx.llvm);
   if (!module)
     return module.takeError();
@@ -1508,6 +1510,22 @@ convert_dxil(
           inlined = true;
         }
     }
+  // [WaveSize] requires the wave-sensitive operations to see the requested hardware population. A declaration on its
+  // own is inert, including when it reaches only a uniform group barrier, and can stay on this GPU's native wave size.
+  auto wave_size = shader->shader_info.wave_size;
+  if (wave_size && ctx.simd_width && wave_size != ctx.simd_width) {
+    bool requires_wave_size = false;
+    if (start)
+      for (auto &I : instructions(*start))
+        if (auto call = dyn_cast<CallInst>(&I); call && is_dx_op(call) && is_wave_op(opcode(call))) {
+          requires_wave_size = true;
+          break;
+        }
+    if (requires_wave_size)
+      return make_error<UnsupportedFeature>(
+          std::format("the shader needs waves of {} lanes, and this GPU's have {}", wave_size, ctx.simd_width)
+      );
+  }
   // LLVM's integer division and remainder by zero are undefined, as is INT_MIN / -1, and Apple's GPUs give the dividend
   // for a remainder by zero; D3D's give all ones (DXIL.rst, UDiv), as DXBC's udiv does here. a divisor that may be zero
   // (or -1, signed) divides as one when it is, and a quotient or remainder by zero is all ones

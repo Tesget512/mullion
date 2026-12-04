@@ -15,6 +15,26 @@ void cs(uint t : SV_GroupIndex) {
 }
 )hlsl";
 
+// A WaveSize declaration by itself has no cross-lane semantics. A shader that does not query or exchange wave data can
+// run at the device's native SIMD width even when its source was compiled for another size.
+static const char thread_local_hlsl[] = R"hlsl(
+RWStructuredBuffer<uint> output : register(u0);
+[WaveSize(64)] [numthreads(GROUP, 1, 1)]
+void cs(uint t : SV_GroupIndex) {
+  output[t] = t;
+}
+)hlsl";
+
+// A threadgroup barrier is uniform across the whole group and does not depend on which lanes share a hardware wave.
+static const char group_barrier_hlsl[] = R"hlsl(
+RWStructuredBuffer<uint> output : register(u0);
+[WaveSize(64)] [numthreads(GROUP, 1, 1)]
+void cs(uint t : SV_GroupIndex) {
+  GroupMemoryBarrierWithGroupSync();
+  output[t] = t;
+}
+)hlsl";
+
 int
 main(int argc, char **argv) {
   Compiler compiler;
@@ -128,5 +148,49 @@ main(int argc, char **argv) {
       readback->Unmap(0, nullptr);
     }
   }
+
+  const UINT thread_local_group = D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP;
+  auto thread_local_shader =
+      compiler.compile(thread_local_hlsl, "cs", "cs_6_6", {"GROUP=" + std::to_string(thread_local_group)});
+  auto group_barrier_shader =
+      compiler.compile(group_barrier_hlsl, "cs", "cs_6_6", {"GROUP=" + std::to_string(thread_local_group)});
+  const std::pair<const char *, const std::string *> thread_local_shaders[] = {
+      {"thread-local", &thread_local_shader},
+      {"group-barrier", &group_barrier_shader},
+  };
+  for (auto [name, source] : thread_local_shaders) {
+    if (!expect(!source->empty(), "WaveSize(64) %s HLSL", name))
+      return verdict();
+    step(
+        "create WaveSize(64) %s without wave operations against reported range %u..%u", name,
+        options.WaveLaneCountMin, options.WaveLaneCountMax
+    );
+    ComPtr<ID3D12PipelineState> thread_local_pso;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC thread_local_desc{rs.Get(), bytecode(*source)};
+    HRESULT thread_local_hr = device->CreateComputePipelineState(&thread_local_desc, IID_PPV_ARGS(&thread_local_pso));
+    if (!expect(
+            SUCCEEDED(thread_local_hr) && bool(thread_local_pso),
+            "WaveSize(64) %s pipeline HRESULT %#lx, pointer %p", name, thread_local_hr, thread_local_pso.Get()
+        ))
+      return verdict();
+    CHECK(forget(readback.Get()));
+    CHECK(allocator->Reset());
+    CHECK(list->Reset(allocator.Get(), thread_local_pso.Get()));
+    list->CopyResource(output.Get(), initial.Get());
+    transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->SetComputeRootSignature(rs.Get());
+    list->SetComputeRootUnorderedAccessView(0, output->GetGPUVirtualAddress());
+    list->Dispatch(1, 1, 1);
+    transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyResource(readback.Get(), output.Get());
+    transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    CHECK(submit(device.Get(), queue.Get(), list.Get()));
+    UINT *thread_local_got;
+    CHECK(readback->Map(0, nullptr, (void **)&thread_local_got));
+    for (UINT t = 0; t < thread_local_group; t++)
+      expect(thread_local_got[t] == t, "%s thread %u wrote %u", name, t, thread_local_got[t]);
+    readback->Unmap(0, nullptr);
+  }
+
   return verdict();
 }
