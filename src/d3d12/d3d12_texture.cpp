@@ -452,13 +452,13 @@ public:
                                              : storage->allocate(flags));
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
-      // On non-Apple7 GPUs using fallback useHeaps:/useResources:, Metal's useHeap: ignores
-      // textures with RenderTarget/ShaderWrite usage; check actual texture_info.usage rather than
-      // only desc_.Flags so any writable/attachment placed texture (including R8_UINT feedback targets)
-      // is explicitly registered for useResources:, while read-only placed textures stay on useHeaps: only.
+      // On non-Apple7 GPUs using fallback useHeaps:/useResources:, Metal's useHeap: covers placed
+      // read-only and ShaderWrite-only (non-RT) textures/buffers natively (verified 0 mismatches under
+      // default & MTL_DEBUG_LAYER=1), while RenderTarget/DepthStencil attachments require explicit
+      // per-encoder useResources: (F7A/F7B). Keep linear_atomic64 textures registered explicitly as well.
       const bool needs_placed_residency =
           placed_on_metal_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
-          (texture_info.usage & (WMTTextureUsageRenderTarget | WMTTextureUsageShaderWrite)) != 0;
+          (texture_info.usage & WMTTextureUsageRenderTarget) != 0;
       if (!placed_on_metal_heap || needs_placed_residency || linear_atomic64) {
         device_->RegisterResidency(storage->current()->texture());
         if (storage->current()->buffer())

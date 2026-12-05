@@ -1911,6 +1911,14 @@ MTLResidencySet_requestResidency(obj_handle_t residency_set) {
 }
 
 WINEMETAL_API void
+WMTResidencySetSetReadOnly(obj_handle_t residency_set, uint8_t read_only) {
+  struct unixcall_wmt_residency_set_readonly params;
+  params.set = residency_set;
+  params.read_only = read_only;
+  UNIX_CALL(WMTUnixResidencySetSetReadOnly, &params);
+}
+
+WINEMETAL_API void
 MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_set) {
   struct unixcall_generic_obj_obj_noret params;
   params.handle = queue;

@@ -510,6 +510,11 @@ struct unixcall_wmt_residency_stats {
   struct WMTMemoryPointer stats_out;
 };
 
+struct unixcall_wmt_residency_set_readonly {
+  obj_handle_t set;
+  uint8_t read_only;
+};
+
 struct unixcall_mtldevice_newheap {
   obj_handle_t device;
   struct WMTConstMemoryPointer info;

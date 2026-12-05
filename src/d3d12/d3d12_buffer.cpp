@@ -120,14 +120,13 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
-    device_->RegisterResidencyAndVA(buffer->current());
+    const bool is_uav = (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    if (is_uav)
+      device_->RegisterResidencyAndVA(buffer->current());
+    else
+      device_->RegisterReadOnlyResidencyAndVA(buffer->current());
     const bool allocated_on_heap = buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap);
-    const bool needs_placed_uav_residency =
-        allocated_on_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
-        (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-    if (needs_placed_uav_residency)
-      device_->RegisterResidency(buffer->current()->buffer());
-    residency_registered_ = !allocated_on_heap || needs_placed_uav_residency;
+    residency_registered_ = !allocated_on_heap;
 
     return S_OK;
   };

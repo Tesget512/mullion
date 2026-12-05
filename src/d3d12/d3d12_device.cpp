@@ -281,6 +281,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   std::vector<uint32_t> free_ray_functions_;
   uint32_t next_ray_function_ = SM50_RAY_FUNCTION_FIRST_SHADER;
   WMT::Reference<WMT::ResidencySet> residency_set_;
+  WMT::Reference<WMT::ResidencySet> readonly_residency_set_;
   // the set kept wired while the GPU idles (mullion_heartbeat.hpp)
   uint64_t heartbeat_ = 0;
   WMT::Reference<WMT::Heap> spare_tile_;
@@ -392,11 +393,21 @@ public:
       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
       return E_FAIL;
     }
+    if (!adapter_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7)) {
+      readonly_residency_set_ = adapter_->GetMTLDevice().newResidencySet(0, err);
+      if (readonly_residency_set_)
+        readonly_residency_set_.setReadOnly(true);
+    }
     heartbeat_ = heartbeat::Watch([this] {
       std::unique_lock<mullion::mutex> lock(residency_lock_);
-      if (std::exchange(residency_dirty_, false))
+      if (std::exchange(residency_dirty_, false)) {
         residency_set_.commit();
+        if (readonly_residency_set_)
+          readonly_residency_set_.commit();
+      }
       residency_set_.requestResidency();
+      if (readonly_residency_set_)
+        readonly_residency_set_.requestResidency();
     });
     format_inspector_.Inspect(GetMTLDevice());
     keep_structure_inputs = Config::getInstance().getOption<bool>("d3d12.keepAccelerationStructureInputs", true);
@@ -2650,13 +2661,21 @@ public:
   CommitResidency() final {
     heartbeat::Submitted();
     std::unique_lock<mullion::mutex> lock(residency_lock_);
-    if (std::exchange(residency_dirty_, false))
+    if (std::exchange(residency_dirty_, false)) {
       residency_set_.commit();
+      if (readonly_residency_set_)
+        readonly_residency_set_.commit();
+    }
   }
 
   WMT::ResidencySet
   GetGlobalResidencySet() {
     return residency_set_;
+  };
+
+  WMT::ResidencySet
+  GetReadOnlyResidencySet() {
+    return readonly_residency_set_;
   };
 
   bool
@@ -2736,9 +2755,22 @@ public:
   }
 
   HRESULT
+  RegisterReadOnlyResidency(WMT::Allocation allocation) {
+    std::unique_lock<mullion::mutex> lock(residency_lock_);
+    if (readonly_residency_set_)
+      readonly_residency_set_.addAllocations(&allocation, 1);
+    else
+      residency_set_.addAllocations(&allocation, 1);
+    residency_dirty_ = true;
+    return S_OK;
+  }
+
+  HRESULT
   UnregisterResidency(WMT::Allocation allocation) {
     std::unique_lock<mullion::mutex> lock(residency_lock_);
     residency_set_.removeAllocations(&allocation, 1);
+    if (readonly_residency_set_)
+      readonly_residency_set_.removeAllocations(&allocation, 1);
     residency_dirty_ = true;
     return S_OK;
   }
@@ -2758,6 +2790,28 @@ public:
     std::unique_lock<mullion::mutex> lock(residency_lock_);
     auto buffer = allocation->buffer();
     residency_set_.addAllocations(&buffer, 1);
+    residency_dirty_ = true;
+    return S_OK;
+  }
+
+  HRESULT
+  RegisterReadOnlyResidencyAndVA(BufferAllocation *allocation) {
+    {
+      std::unique_lock<mullion::shared_mutex> lock(va_lock_);
+      interval_map_.emplace(allocation->gpuAddress(), allocation);
+      if (allocation->sparse_tile_bytes)
+        sparse_buffer_mappings_.emplace(
+            allocation->gpuAddress(), std::vector<uint64_t>(allocation->sparse_tile_count)
+        );
+    }
+    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+      return S_OK;
+    std::unique_lock<mullion::mutex> lock(residency_lock_);
+    auto buffer = allocation->buffer();
+    if (readonly_residency_set_)
+      readonly_residency_set_.addAllocations(&buffer, 1);
+    else
+      residency_set_.addAllocations(&buffer, 1);
     residency_dirty_ = true;
     return S_OK;
   }

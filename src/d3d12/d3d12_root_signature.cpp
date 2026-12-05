@@ -684,7 +684,7 @@ public:
           return FAIL(E_OUTOFMEMORY);
         memcpy(info.memory.get(), EncodedStaticSamplers, info.length);
         StaticSamplersAddress = info.gpu_address;
-        device_->RegisterResidency(static_samplers_buffer_);
+        device_->RegisterReadOnlyResidency(static_samplers_buffer_);
       }
     }
 

@@ -982,8 +982,9 @@ public:
       char res_buf[48];
       if (qstats.using_fallback_residency || !native_residency_) {
         std::snprintf(
-            res_buf, sizeof(res_buf), "Batched(%lluR/%lluH)",
-            static_cast<unsigned long long>(qstats.residency_resources),
+            res_buf, sizeof(res_buf), "Batched(%lluW+%lluR/%lluH)",
+            static_cast<unsigned long long>(qstats.residency_writable),
+            static_cast<unsigned long long>(qstats.residency_readonly),
             static_cast<unsigned long long>(qstats.residency_heaps)
         );
       } else {

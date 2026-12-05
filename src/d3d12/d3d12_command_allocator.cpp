@@ -299,7 +299,7 @@ MTLD3D12CommandAllocatorImpl::NewArgumentsBuffer(size_t Length) {
     return false;
   }
   // resident with the device's, as a list may use addresses in any of them, not only the one it binds
-  device_->RegisterResidency(buffer);
+  device_->RegisterReadOnlyResidency(buffer);
   recording.buffers.push_back({std::move(buffer), buffer_info.gpu_address, Length});
   return true;
 }

@@ -3495,8 +3495,23 @@ public:
   };
 
   void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT Count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *Views) {
-    for (UINT i = 0; i < Count && StartSlot + i < std::size(so_views_); i++)
+    const bool promote_writable = !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7);
+    for (UINT i = 0; i < Count && StartSlot + i < std::size(so_views_); i++) {
       so_views_[StartSlot + i] = Views ? Views[i] : D3D12_STREAM_OUTPUT_BUFFER_VIEW{};
+      if (promote_writable && Views) {
+        auto promote = [&](D3D12_GPU_VIRTUAL_ADDRESS va) {
+          if (!va)
+            return;
+          uint64_t offset = 0;
+          if (auto *alloc = device_->LookupBufferByVA(va, &offset)) {
+            if (!alloc->flags().test(BufferAllocationFlag::AllocatedOnHeap) && alloc->buffer())
+              device_->RegisterResidency(alloc->buffer());
+          }
+        };
+        promote(Views[i].BufferLocation);
+        promote(Views[i].BufferFilledSizeLocation);
+      }
+    }
   };
 
   void STDMETHODCALLTYPE

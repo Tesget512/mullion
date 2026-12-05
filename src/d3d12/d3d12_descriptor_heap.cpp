@@ -186,7 +186,7 @@ public:
       mapped_argument_buffer_ =
           reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer_->current()->mappedMemory(0));
       argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
-      device_->RegisterResidencyAndVA(buffer_->current());
+      device_->RegisterReadOnlyResidencyAndVA(buffer_->current());
     } else if (!descriptors_.empty()) {
       // what CopyDescriptors takes to a heap shaders read: zeroed like that heap's own memory, so a descriptor nothing
       // has written is copied as the null descriptor it is there
@@ -706,7 +706,7 @@ public:
       mapped_argument_buffer_ = reinterpret_cast<SamplerGPUStorage *>(buffer_->current()->mappedMemory(0));
       argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
       // FIXME: is residency required for descriptor heap? Should be the case for Metal 4
-      device_->RegisterResidencyAndVA(buffer_->current());
+      device_->RegisterReadOnlyResidencyAndVA(buffer_->current());
     } else {
       mapped_argument_buffer_ =
           reinterpret_cast<SamplerGPUStorage *>(calloc(samplers_.size(), 2 * sizeof(SamplerGPUStorage)));

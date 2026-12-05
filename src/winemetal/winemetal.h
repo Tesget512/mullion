@@ -2441,6 +2441,7 @@ WINEMETAL_API void MTLResidencySet_commit(obj_handle_t residency_set);
 // makes the set's allocations resident now: macOS unwires GPU memory a while after the GPU goes idle, and the next
 // submission then waits for it to be wired again (mullion_heartbeat.hpp)
 WINEMETAL_API void MTLResidencySet_requestResidency(obj_handle_t residency_set);
+WINEMETAL_API void WMTResidencySetSetReadOnly(obj_handle_t residency_set, uint8_t read_only);
 
 WINEMETAL_API void MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_set);
 
@@ -2451,8 +2452,10 @@ struct WMTFallbackResidencyStats {
   uint32_t set_count;
   uint64_t encoder_binds;
   uint64_t snapshot_rebuilds;
+  uint32_t writable_resource_count;
+  uint32_t readonly_resource_count;
 };
-STATIC_ASSERT(sizeof(struct WMTFallbackResidencyStats) == 32);
+STATIC_ASSERT(sizeof(struct WMTFallbackResidencyStats) == 40);
 
 WINEMETAL_API void WMTGetFallbackResidencyStats(obj_handle_t queue, struct WMTFallbackResidencyStats *stats_out);
 
@@ -2686,7 +2689,7 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixDeviceSparseResidencyInTiles, WMTUnixDeviceNewSpecializedRenderPipeline, WMTUnixBinaryArchiveAdd,
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
        WMTUnixDeviceSupportsRaytracing, WMTUnixDeviceSupportsRaytracingFromRender,
-       WMTUnixGetFallbackResidencyStats, WMTUnixCallCount };
+       WMTUnixGetFallbackResidencyStats, WMTUnixResidencySetSetReadOnly, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);

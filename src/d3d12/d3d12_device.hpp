@@ -169,6 +169,8 @@ struct D3D12CommandQueueHudStats {
   bool gpu_time_valid = false;
   bool using_fallback_residency = false;
   uint64_t residency_resources = 0;
+  uint64_t residency_writable = 0;
+  uint64_t residency_readonly = 0;
   uint64_t residency_heaps = 0;
   uint64_t residency_rebuilds = 0;
 };
@@ -966,6 +968,8 @@ public:
   virtual HRESULT GetAdapter(REFIID riid, void **ppAdapter) = 0;
 
   virtual WMT::ResidencySet GetGlobalResidencySet() = 0;
+
+  virtual WMT::ResidencySet GetReadOnlyResidencySet() = 0;
   // what shared fences need, made with the first: a D3DKMT device, and a listener for their events
   virtual EventListener &GetEventListener() = 0;
   // commits the global residency set's changes; queues call it before committing a command buffer
@@ -988,9 +992,13 @@ public:
 
   virtual HRESULT RegisterResidency(WMT::Allocation allocation) = 0;
 
+  virtual HRESULT RegisterReadOnlyResidency(WMT::Allocation allocation) = 0;
+
   virtual HRESULT UnregisterResidency(WMT::Allocation allocation) = 0;
 
   virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation) = 0;
+
+  virtual HRESULT RegisterReadOnlyResidencyAndVA(BufferAllocation *allocation) = 0;
 
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
   // the address alone, and what ends with it (the buffer's acceleration structures)

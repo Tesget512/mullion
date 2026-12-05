@@ -1327,8 +1327,11 @@ public:
     }
     if (!queue_)
       return FAIL(E_FAIL);
-    if constexpr (!Metal4)
+    if constexpr (!Metal4) {
       queue_.addResidencySet(device_->GetGlobalResidencySet());
+      if (auto ro = device_->GetReadOnlyResidencySet())
+        queue_.addResidencySet(ro);
+    }
     gate_->device = device_;
 
     fence_ = metal_device.newFence();
@@ -2770,6 +2773,8 @@ public:
       stats.using_fallback_residency =
           res.using_fallback != 0 || !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7);
       stats.residency_resources = res.resource_count;
+      stats.residency_writable = res.writable_resource_count;
+      stats.residency_readonly = res.readonly_resource_count;
       stats.residency_heaps = res.heap_count;
       stats.residency_rebuilds = res.snapshot_rebuilds;
     }

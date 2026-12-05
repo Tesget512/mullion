@@ -811,6 +811,11 @@ public:
   requestResidency() {
     MTLResidencySet_requestResidency(handle);
   }
+
+  void
+  setReadOnly(bool read_only) {
+    WMTResidencySetSetReadOnly(handle, read_only ? 1u : 0u);
+  }
 };
 
 class CommandBuffer : public Object {
