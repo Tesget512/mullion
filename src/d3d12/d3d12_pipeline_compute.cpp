@@ -103,7 +103,11 @@ public:
       WMTComputePipelineInfo info;
       WMT::InitializeComputePipelineInfo(info);
       info.compute_function = cs_func;
-      info.support_indirect_command_buffers = true;
+      static const bool always_icb = env::getEnvVar("MULLION_COMPUTE_ICB_ALWAYS") == "1";
+      info.support_indirect_command_buffers =
+          metal.supportsFamily(WMTGPUFamilyApple7) || always_icb;
+      if (!info.support_indirect_command_buffers)
+        compute_function = cs_func;
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       if (DeferredPipeline::Enabled() && !groups_work_together) {
@@ -165,6 +169,26 @@ public:
     return GetCachedPipelineBlob(blob);
   }
 };
+
+WMT::ComputePipelineState
+MTLD3D12ComputePipelineState::GetICBPipeline(MTLD3D12Device *device) {
+  WaitPipeline();
+  if (!compute_function)
+    return pso;
+  std::lock_guard<mullion::mutex> lock(icb_pso_lock_);
+  if (!icb_pso) {
+    WMTComputePipelineInfo info;
+    WMT::InitializeComputePipelineInfo(info);
+    info.compute_function = compute_function;
+    info.support_indirect_command_buffers = true;
+    WMT::Reference<WMT::Error> error;
+    if (!(icb_pso = device->Archived(info, error, [&](auto &info, auto &error) {
+            return device->GetMTLDevice().newComputePipelineState(info, error);
+          }, library_key)))
+      ERR("Failed to create ICB compute PSO of shader ", name, ": ", error.description().getUTF8String());
+  }
+  return icb_pso;
+}
 
 HRESULT
 CreateComputePipelineState(

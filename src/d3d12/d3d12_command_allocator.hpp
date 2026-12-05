@@ -532,6 +532,20 @@ public:
   EncodeComputeCommand() {
     assert(encoder_current->type == EncoderType::Compute);
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
+    constexpr bool is_dispatch =
+        std::is_same_v<cmd_struct, wmtcmd_compute_dispatch> ||
+        std::is_same_v<cmd_struct, wmtcmd_compute_dispatch_indirect> ||
+        std::is_same_v<cmd_struct, wmtcmd_compute_executecommands> ||
+        std::is_same_v<cmd_struct, wmtcmd_compute_executecommands_indirect>;
+    if constexpr (is_dispatch) {
+      if (encoder->pending_barrier_scope) {
+        auto &barrier = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
+        barrier.type = WMTComputeCommandMemoryBarrier;
+        barrier.scope = (WMTBarrierScope)encoder->pending_barrier_scope;
+        encoder->pending_barrier_scope = 0;
+      }
+      encoder->has_dispatched = true;
+    }
     auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
     encoder->cmd_tail->next.set(storage);
     encoder->cmd_tail = (wmtcmd_base *)storage;
@@ -542,10 +556,11 @@ public:
 
   // the dispatches of a pass run unordered: those after this see what those before it wrote
   void
-  OrderDispatches() {
-    auto &barrier = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
-    barrier.type = WMTComputeCommandMemoryBarrier;
-    barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+  OrderDispatches(uint32_t scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures) {
+    assert(encoder_current->type == EncoderType::Compute);
+    auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
+    if (encoder->has_dispatched)
+      encoder->pending_barrier_scope |= scope;
   }
 
   template <typename cmd_struct>

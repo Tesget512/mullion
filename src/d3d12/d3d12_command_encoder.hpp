@@ -208,6 +208,8 @@ struct ComputeEncoderData : EncoderData {
   wmtcmd_base *cmd_tail;
   // it dispatches rays, whose kernel reads the sparse buffer table even when there is none
   bool rays = false;
+  bool has_dispatched = false;
+  uint32_t pending_barrier_scope = 0;
 };
 
 // bindings recorded once; the queue submits each part before making the next

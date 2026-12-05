@@ -689,6 +689,9 @@ public:
 class MTLD3D12ComputePipelineState : public MTLD3D12PipelineState {
 public:
   WMT::Reference<WMT::ComputePipelineState> pso;
+  WMT::Reference<WMT::Function> compute_function;
+  WMT::Reference<WMT::ComputePipelineState> icb_pso;
+  mullion::mutex icb_pso_lock_;
   // `pso` while a compile thread makes it (DeferredPipeline): a dispatch reads it after WaitPipeline
   std::shared_ptr<DeferredPipeline> deferred;
   void
@@ -696,6 +699,7 @@ public:
     if (deferred)
       deferred->Wait();
   }
+  WMT::ComputePipelineState GetICBPipeline(MTLD3D12Device *device);
   WMTSize threadgroup_size;
   // see MTL_SHADER_REFLECTION::GroupsWorkTogether and DeviceAtomics64
   bool groups_work_together = false;

@@ -638,10 +638,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(
 
   auto &cmd_setpso = EncodeComputeCommand<wmtcmd_compute_setpso>();
   cmd_setpso.type = WMTComputeCommandSetPSO;
-  cmd_setpso.pso = pPSO->pso;
+  WMT::ComputePipelineState icb_pso = pPSO->GetICBPipeline(device_);
+  cmd_setpso.pso = icb_pso;
   cmd_setpso.threadgroup_size = pPSO->threadgroup_size; // not really used
   if (device_->NamesPasses())
-    device_->NamePass(encoder_current, pPSO->name, pPSO->pso);
+    device_->NamePass(encoder_current, pPSO->name, icb_pso);
 
   auto &cmd = EncodeComputeCommand<wmtcmd_compute_executecommands_indirect>();
   cmd.type = WMTComputeCommandExecuteCommandsInBufferIndirect;

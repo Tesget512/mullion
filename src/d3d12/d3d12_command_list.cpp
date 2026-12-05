@@ -189,6 +189,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   uint64_t rootarg_graphics_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
 
   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
+  bool compute_pso_is_icb_ = false;
   // SetPipelineState1's, which DispatchRays runs
   Com<MTLD3D12StateObject> state_object_;
   Com<MTLD3D12RootSignature, false> rootsig_compute_;
@@ -794,6 +795,7 @@ public:
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
     pso_graphics_ = nullptr;
     pso_compute_ = nullptr;
+    compute_pso_is_icb_ = false;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
       if (!pso->IsComputePipelineState)
         pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
@@ -2347,11 +2349,12 @@ public:
     compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
     dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
     dirty_state_.set(DirtyState::ComputePipelineState);
+    compute_pso_is_icb_ = false;
     return compute;
   }
 
   bool
-  PreDispatch(bool SkipResourceBinding = false) {
+  PreDispatch(bool SkipResourceBinding = false, bool NeedICB = false) {
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       Overlap(StartComputePass(), {});
 
@@ -2363,19 +2366,22 @@ public:
         return false;
     // a pipeline whose Metal compile failed on a compile thread dispatches nothing
     pso_compute_->WaitPipeline();
-    if (!pso_compute_->pso)
+    bool use_icb = NeedICB && bool(pso_compute_->compute_function);
+    WMT::ComputePipelineState target_pso = use_icb ? pso_compute_->GetICBPipeline(device_) : pso_compute_->pso;
+    if (!target_pso)
       return false;
 
-    if (dirty_state_.test(DirtyState::ComputePipelineState)) {
+    if (dirty_state_.test(DirtyState::ComputePipelineState) || compute_pso_is_icb_ != use_icb) {
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
       cmd_setpso.type = WMTComputeCommandSetPSO;
-      cmd_setpso.pso = pso_compute_->pso;
+      cmd_setpso.pso = target_pso;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
       dirty_state_.clr(DirtyState::ComputePipelineState);
+      compute_pso_is_icb_ = use_icb;
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": compute pipeline ", pso_compute_->name);
       if (device_->NamesPasses())
-        device_->NamePass(allocator_->encoder_current, pso_compute_->name, pso_compute_->pso);
+        device_->NamePass(allocator_->encoder_current, pso_compute_->name, target_pso);
     }
     BindComputeRootArguments(SkipResourceBinding);
     return true;
@@ -3212,15 +3218,20 @@ public:
   // stored. a dispatch writes through UAVs alone and keeps its pass: `dispatched` is a barrier on one, before or after.
   // true when no later barrier of the call can order more; their resources still count (BarrierLeaves, BarrierNames)
   bool
-  Order(bool drew, bool dispatched) {
+  Order(bool drew, bool dispatched, uint32_t compute_scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures) {
     auto type = allocator_->encoder_current ? allocator_->encoder_current->type : EncoderType::Null;
-    if (type == EncoderType::Render && drew)
+    if (type == EncoderType::Render && drew) {
       allocator_->InvalidateCurrentPass();
-    else if (type == EncoderType::Compute && dispatched)
-      allocator_->OrderDispatches();
-    else
-      return type != EncoderType::Render && type != EncoderType::Compute;
-    return true;
+      return true;
+    }
+    if (type == EncoderType::Compute) {
+      if (dispatched && compute_scope)
+        allocator_->OrderDispatches(compute_scope);
+      auto encoder = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
+      constexpr uint32_t full_scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+      return !encoder->has_dispatched || (encoder->pending_barrier_scope & full_scope) == full_scope;
+    }
+    return type != EncoderType::Render && type != EncoderType::Compute;
   }
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
@@ -3233,6 +3244,11 @@ public:
     }));
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
+    constexpr auto compute_reads =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    constexpr uint32_t full_scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+    static const bool barrier_opt = env::getEnvVar("MULLION_COMPUTE_BARRIER_OPT") != "0";
     // Metal orders passes that reach one memory through a reserved buffer and through another resource only with
     // what the queue encodes for an aliasing barrier between them (EncoderType::Settle; d3d12_sparse_remap)
     if (std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
@@ -3264,17 +3280,40 @@ public:
                                                                             : nullptr);
       if (ordered)
         continue;
+      auto resource_scope = [&](ID3D12Resource *resource) -> uint32_t {
+        if (!barrier_opt || !resource)
+          return full_scope;
+        return static_cast<MTLD3D12Resource *>(resource)->texture ? WMTBarrierScopeTextures : WMTBarrierScopeBuffers;
+      };
       // a UAV barrier orders UAV accesses alone: a render pass whose draws used none keeps going, as a dispatch's would
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && allocator_->encoder_current &&
           allocator_->encoder_current->type == EncoderType::Render &&
           allocator_->encoder_current != uav_draw_pass_) {
-        ordered = Order(false, true);
+        ordered = Order(false, true, resource_scope(barrier.UAV.pResource));
         continue;
       }
       bool other = barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       auto &states = barrier.Transition;
+      bool compute_order = true;
+      uint32_t compute_scope = full_scope;
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+        compute_scope = resource_scope(barrier.UAV.pResource);
+      } else if (!other) {
+        if (barrier_opt && (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)) {
+          compute_order = false;
+        } else if (barrier_opt) {
+          bool before_uav = (states.StateBefore & uav) != 0;
+          bool into_uav_from_compute =
+              (states.StateAfter & uav) != 0 &&
+              (states.StateBefore == D3D12_RESOURCE_STATE_COMMON || (states.StateBefore & compute_reads) != 0);
+          compute_order = before_uav || into_uav_from_compute;
+        } else {
+          compute_order = ((states.StateBefore | states.StateAfter) & uav) != 0;
+        }
+        compute_scope = resource_scope(states.pResource);
+      }
       ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)),
-                      other || ((states.StateBefore | states.StateAfter) & uav));
+                      compute_order, compute_scope);
     }
   };
 
@@ -4268,12 +4307,14 @@ public:
           return;
         }
       } else {
-        if (!PreDispatch(sig->UpdateRootArguments))
+        bool direct_indirect = !parts && !sig->UpdateRootArguments && !CountBufferAddress && !predication_region_ &&
+                               active_statistics_.empty();
+        bool need_icb = !parts && !direct_indirect;
+        if (!PreDispatch(sig->UpdateRootArguments, need_icb))
           return;
         // commands that only dispatch, all of them, are Metal's own indirect dispatches of the arguments where they
         // are: no resolver writing an indirect command buffer, and no barrier between the two
-        if (!parts && !sig->UpdateRootArguments && !CountBufferAddress && !predication_region_ &&
-            active_statistics_.empty()) {
+        if (direct_indirect) {
           for (UINT i = 0; i < MaxCommandCount; i++) {
             auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
             dispatch.type = WMTComputeCommandDispatchIndirect;
@@ -4286,7 +4327,7 @@ public:
         auto split_pass = !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7)
                               ? std::function<void()>([&] {
                                   StartComputePass();
-                                  PreDispatch(sig->UpdateRootArguments);
+                                  PreDispatch(sig->UpdateRootArguments, need_icb);
                                 })
                               : std::function<void()>{};
         cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)

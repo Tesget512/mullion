@@ -918,6 +918,7 @@ classify_mtl_allocation(id obj) {
 @end
 
 enum { kCmdBufResidencySlots = 128 };
+enum { kHudFrameBuckets = 16 };
 struct MullionCmdBufResidencyEntry {
   uintptr_t cmdbuf_ptr;
   uint64_t applied_gen;
@@ -926,6 +927,14 @@ struct MullionCmdBufResidencyEntry {
   NSUInteger active_rt_count;
   NSUInteger active_rt_cap;
   BOOL had_gpu_encoder;
+  BOOL is_present;
+};
+
+struct MullionHudFrameBucket {
+  uint64_t frame_id;
+  uint64_t gpu_ns;
+  uint32_t inflight_cbs;
+  BOOL presented;
 };
 
 @interface MullionQueueResidencyState : NSObject {
@@ -941,18 +950,20 @@ struct MullionCmdBufResidencyEntry {
   uint64_t merged_ro_gen_;
   struct MullionCmdBufResidencyEntry cmdbuf_slots_[kCmdBufResidencySlots];
   NSUInteger cmdbuf_cursor_;
+  struct MullionHudFrameBucket hud_frames_[kHudFrameBuckets];
+  uint64_t hud_frame_seq_;
   _Atomic uint64_t encoder_binds_;
   _Atomic uint64_t snapshot_rebuilds_;
   _Atomic uint32_t last_active_rt_count_;
-  _Atomic uint64_t last_async_gpu_sample_ns_;
   _Atomic uint64_t async_gpu_ema_ns_;
 }
 - (void)addSet:(MullionFallbackResidencySet *)set;
 - (void)clearCommandBuffer:(uintptr_t)cmdbufPtr;
-- (BOOL)consumeCommandBufferOnCommit:(uintptr_t)cmdbufPtr;
+- (BOOL)consumeCommandBufferOnCommit:(uintptr_t)cmdbufPtr outIsPresent:(BOOL *)outIsPresent;
+- (void)markCommandBufferPresent:(uintptr_t)cmdbufPtr;
 - (void)recordActiveRTTexture:(id<MTLTexture>)tex forCommandBuffer:(uintptr_t)cmdbufPtr;
-- (void)recordAsyncGpuTimeNs:(uint64_t)gpuNs;
-- (BOOL)shouldAttachAsyncGpuSample;
+- (uint64_t)beginHudCommandBuffer:(BOOL)isPresent;
+- (void)completeHudCommandBuffer:(uint64_t)frameId gpuNs:(uint64_t)gpuNs;
 - (MullionResidencySnapshot *)copyMergedSnapshotForCommandBuffer:(uintptr_t)cmdbufPtr
                                                             mode:(int)mode
                                                 outApplyWritable:(BOOL *)outApplyWritable
@@ -981,10 +992,11 @@ struct MullionCmdBufResidencyEntry {
     merged_ro_gen_ = 1;
     memset(cmdbuf_slots_, 0, sizeof(cmdbuf_slots_));
     cmdbuf_cursor_ = 0;
+    memset(hud_frames_, 0, sizeof(hud_frames_));
+    hud_frame_seq_ = 1;
     atomic_init(&encoder_binds_, 0);
     atomic_init(&snapshot_rebuilds_, 0);
     atomic_init(&last_active_rt_count_, 0);
-    atomic_init(&last_async_gpu_sample_ns_, 0);
     atomic_init(&async_gpu_ema_ns_, 0);
   }
   return self;
@@ -1041,6 +1053,7 @@ struct MullionCmdBufResidencyEntry {
   }
   slot->active_rt_count = 0;
   slot->had_gpu_encoder = NO;
+  slot->is_present = NO;
 }
 
 - (void)clearCommandBuffer:(uintptr_t)cmdbufPtr {
@@ -1058,15 +1071,29 @@ struct MullionCmdBufResidencyEntry {
   os_unfair_lock_unlock(&lock_);
 }
 
-- (BOOL)consumeCommandBufferOnCommit:(uintptr_t)cmdbufPtr {
+- (void)markCommandBufferPresent:(uintptr_t)cmdbufPtr {
+  if (!cmdbufPtr)
+    return;
+  os_unfair_lock_lock(&lock_);
+  struct MullionCmdBufResidencyEntry *slot = [self _findOrAllocCmdBufSlotUnderLock:cmdbufPtr];
+  if (slot)
+    slot->is_present = YES;
+  os_unfair_lock_unlock(&lock_);
+}
+
+- (BOOL)consumeCommandBufferOnCommit:(uintptr_t)cmdbufPtr outIsPresent:(BOOL *)outIsPresent {
+  if (outIsPresent)
+    *outIsPresent = NO;
   if (!cmdbufPtr)
     return NO;
   BOOL had_gpu = NO;
+  BOOL is_present = NO;
   uint32_t rt_cnt = 0;
   os_unfair_lock_lock(&lock_);
   for (NSUInteger i = 0; i < kCmdBufResidencySlots; i++) {
     if (cmdbuf_slots_[i].cmdbuf_ptr == cmdbufPtr) {
       had_gpu = cmdbuf_slots_[i].had_gpu_encoder;
+      is_present = cmdbuf_slots_[i].is_present;
       rt_cnt = (uint32_t)cmdbuf_slots_[i].active_rt_count;
       [self _clearSlotActiveRTsUnderLock:&cmdbuf_slots_[i]];
       cmdbuf_slots_[i].cmdbuf_ptr = 0;
@@ -1076,6 +1103,8 @@ struct MullionCmdBufResidencyEntry {
     }
   }
   os_unfair_lock_unlock(&lock_);
+  if (outIsPresent)
+    *outIsPresent = is_present;
   if (had_gpu)
     atomic_store_explicit(&last_active_rt_count_, rt_cnt, memory_order_relaxed);
   return had_gpu;
@@ -1139,21 +1168,44 @@ struct MullionCmdBufResidencyEntry {
   os_unfair_lock_unlock(&lock_);
 }
 
-- (BOOL)shouldAttachAsyncGpuSample {
-  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  uint64_t prev = atomic_load_explicit(&last_async_gpu_sample_ns_, memory_order_relaxed);
-  if (prev != 0 && now - prev < 200000000ULL)
-    return NO;
-  return atomic_compare_exchange_strong_explicit(
-      &last_async_gpu_sample_ns_, &prev, now, memory_order_relaxed, memory_order_relaxed);
+- (uint64_t)beginHudCommandBuffer:(BOOL)isPresent {
+  os_unfair_lock_lock(&lock_);
+  uint64_t fid = hud_frame_seq_;
+  struct MullionHudFrameBucket *b = &hud_frames_[fid % kHudFrameBuckets];
+  if (b->frame_id != fid) {
+    b->frame_id = fid;
+    b->gpu_ns = 0;
+    b->inflight_cbs = 0;
+    b->presented = NO;
+  }
+  b->inflight_cbs++;
+  if (isPresent) {
+    b->presented = YES;
+    hud_frame_seq_++;
+  }
+  os_unfair_lock_unlock(&lock_);
+  return fid;
 }
 
-- (void)recordAsyncGpuTimeNs:(uint64_t)gpuNs {
-  if (!gpuNs)
-    return;
-  uint64_t prev = atomic_load_explicit(&async_gpu_ema_ns_, memory_order_relaxed);
-  uint64_t next = prev ? ((prev * 3 + gpuNs) / 4) : gpuNs;
-  atomic_store_explicit(&async_gpu_ema_ns_, next, memory_order_relaxed);
+- (void)completeHudCommandBuffer:(uint64_t)frameId gpuNs:(uint64_t)gpuNs {
+  uint64_t finished_ns = 0;
+  os_unfair_lock_lock(&lock_);
+  struct MullionHudFrameBucket *b = &hud_frames_[frameId % kHudFrameBuckets];
+  if (b->frame_id == frameId) {
+    b->gpu_ns += gpuNs;
+    if (b->inflight_cbs > 0)
+      b->inflight_cbs--;
+    if (b->presented && b->inflight_cbs == 0 && b->gpu_ns > 0) {
+      finished_ns = b->gpu_ns;
+      b->gpu_ns = 0;
+    }
+  }
+  os_unfair_lock_unlock(&lock_);
+  if (finished_ns) {
+    uint64_t prev = atomic_load_explicit(&async_gpu_ema_ns_, memory_order_relaxed);
+    uint64_t next = prev ? ((prev * 3 + finished_ns) / 4) : finished_ns;
+    atomic_store_explicit(&async_gpu_ema_ns_, next, memory_order_relaxed);
+  }
 }
 
 - (void)_decideApplyUnderLock:(uintptr_t)cmdbufPtr
@@ -1543,10 +1595,8 @@ clear_cmdbuf_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> 
   }
 }
 
-static void
-prepare_commit_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> cmdbuf) {
-  if (!queue || !cmdbuf)
-    return;
+static BOOL
+is_hud_async_gpu_enabled(void) {
   static int hud_async_enabled = -1;
   if (hud_async_enabled < 0) {
     const char *mtl_hud = getenv("MTL_HUD_ENABLED");
@@ -1556,21 +1606,42 @@ prepare_commit_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer
                    (!hud_ext || strcmp(hud_ext, "0") != 0);
     hud_async_enabled = enabled ? 1 : 0;
   }
-  MullionQueueResidencyState *state = get_queue_residency_state(queue, hud_async_enabled ? YES : NO);
+  return hud_async_enabled != 0;
+}
+
+static void
+mark_cmdbuf_hud_present(id<MTLCommandBuffer> cmdbuf) {
+  if (!cmdbuf || !is_hud_async_gpu_enabled())
+    return;
+  MullionQueueResidencyState *state = get_queue_residency_state([cmdbuf commandQueue], YES);
+  if (state) {
+    [state markCommandBufferPresent:(uintptr_t)cmdbuf];
+    [state release];
+  }
+}
+
+static void
+prepare_commit_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> cmdbuf) {
+  if (!queue || !cmdbuf)
+    return;
+  BOOL hud_async = is_hud_async_gpu_enabled();
+  MullionQueueResidencyState *state = get_queue_residency_state(queue, hud_async);
   if (!state)
     return;
-  BOOL had_gpu = [state consumeCommandBufferOnCommit:(uintptr_t)cmdbuf];
-  if (hud_async_enabled && had_gpu && [state shouldAttachAsyncGpuSample]) {
+  BOOL is_present = NO;
+  BOOL had_gpu = [state consumeCommandBufferOnCommit:(uintptr_t)cmdbuf outIsPresent:&is_present];
+  if (hud_async && (had_gpu || is_present)) {
+    uint64_t frame_id = [state beginHudCommandBuffer:is_present];
     MullionQueueResidencyState *retained_state = [state retain];
     [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+      uint64_t ns = 0;
       if (cb.status == MTLCommandBufferStatusCompleted) {
         CFTimeInterval start = cb.GPUStartTime;
         CFTimeInterval end = cb.GPUEndTime;
-        if (end > start) {
-          uint64_t ns = (uint64_t)((end - start) * 1e9);
-          [retained_state recordAsyncGpuTimeNs:ns];
-        }
+        if (end > start)
+          ns = (uint64_t)((end - start) * 1e9);
       }
+      [retained_state completeHudCommandBuffer:frame_id gpuNs:ns];
       [retained_state release];
     }];
   }
@@ -2997,6 +3068,7 @@ _MTLBuffer_didModifyRange(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_presentDrawable(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
+  mark_cmdbuf_hud_present((id<MTLCommandBuffer>)params->handle);
   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
   return STATUS_SUCCESS;
 }
@@ -3004,6 +3076,7 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
+  mark_cmdbuf_hud_present((id<MTLCommandBuffer>)params->handle);
   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
                                    afterMinimumDuration:params->arg1];
   return STATUS_SUCCESS;
