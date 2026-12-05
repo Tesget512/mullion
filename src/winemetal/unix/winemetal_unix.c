@@ -207,6 +207,7 @@ _NSAutoreleasePool_alloc_init(void *obj) {
 }
 
 static void clear_cmdbuf_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> cmdbuf);
+static void prepare_commit_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> cmdbuf);
 
 static NTSTATUS
 _MTLCommandQueue_commandBuffer(void *obj) {
@@ -229,7 +230,7 @@ static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
   id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)params->handle;
-  clear_cmdbuf_fallback_residency([buffer commandQueue], buffer);
+  prepare_commit_fallback_residency([buffer commandQueue], buffer);
   if (test_late_ns) {
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, test_late_ns);
     pthread_mutex_lock(&test_late_mutex);
@@ -921,6 +922,10 @@ struct MullionCmdBufResidencyEntry {
   uintptr_t cmdbuf_ptr;
   uint64_t applied_gen;
   uint64_t applied_ro_gen;
+  id<MTLResource> *active_rts;
+  NSUInteger active_rt_count;
+  NSUInteger active_rt_cap;
+  BOOL had_gpu_encoder;
 };
 
 @interface MullionQueueResidencyState : NSObject {
@@ -938,13 +943,24 @@ struct MullionCmdBufResidencyEntry {
   NSUInteger cmdbuf_cursor_;
   _Atomic uint64_t encoder_binds_;
   _Atomic uint64_t snapshot_rebuilds_;
+  _Atomic uint32_t last_active_rt_count_;
+  _Atomic uint64_t last_async_gpu_sample_ns_;
+  _Atomic uint64_t async_gpu_ema_ns_;
 }
 - (void)addSet:(MullionFallbackResidencySet *)set;
 - (void)clearCommandBuffer:(uintptr_t)cmdbufPtr;
+- (BOOL)consumeCommandBufferOnCommit:(uintptr_t)cmdbufPtr;
+- (void)recordActiveRTTexture:(id<MTLTexture>)tex forCommandBuffer:(uintptr_t)cmdbufPtr;
+- (void)recordAsyncGpuTimeNs:(uint64_t)gpuNs;
+- (BOOL)shouldAttachAsyncGpuSample;
 - (MullionResidencySnapshot *)copyMergedSnapshotForCommandBuffer:(uintptr_t)cmdbufPtr
                                                             mode:(int)mode
                                                 outApplyWritable:(BOOL *)outApplyWritable
-                                                outApplyReadOnly:(BOOL *)outApplyReadOnly;
+                                                outApplyReadOnly:(BOOL *)outApplyReadOnly
+                                                    outActiveRTs:(id<MTLResource> **)outActiveRTs
+                                                outActiveRTCount:(NSUInteger *)outActiveRTCount
+                                                      stackBuf:(id<MTLResource> *)stackBuf
+                                                      stackCap:(NSUInteger)stackCap;
 - (MullionResidencySnapshot *)copyMergedSnapshot;
 - (void)recordEncoderBind;
 - (void)fillStats:(struct WMTFallbackResidencyStats *)out;
@@ -967,6 +983,9 @@ struct MullionCmdBufResidencyEntry {
     cmdbuf_cursor_ = 0;
     atomic_init(&encoder_binds_, 0);
     atomic_init(&snapshot_rebuilds_, 0);
+    atomic_init(&last_active_rt_count_, 0);
+    atomic_init(&last_async_gpu_sample_ns_, 0);
+    atomic_init(&async_gpu_ema_ns_, 0);
   }
   return self;
 }
@@ -1015,18 +1034,51 @@ struct MullionCmdBufResidencyEntry {
   [old release];
 }
 
+- (void)_clearSlotActiveRTsUnderLock:(struct MullionCmdBufResidencyEntry *)slot {
+  for (NSUInteger i = 0; i < slot->active_rt_count; i++) {
+    [slot->active_rts[i] release];
+    slot->active_rts[i] = nil;
+  }
+  slot->active_rt_count = 0;
+  slot->had_gpu_encoder = NO;
+}
+
 - (void)clearCommandBuffer:(uintptr_t)cmdbufPtr {
   if (!cmdbufPtr)
     return;
   os_unfair_lock_lock(&lock_);
   for (NSUInteger i = 0; i < kCmdBufResidencySlots; i++) {
     if (cmdbuf_slots_[i].cmdbuf_ptr == cmdbufPtr) {
+      [self _clearSlotActiveRTsUnderLock:&cmdbuf_slots_[i]];
       cmdbuf_slots_[i].cmdbuf_ptr = 0;
       cmdbuf_slots_[i].applied_gen = 0;
       cmdbuf_slots_[i].applied_ro_gen = 0;
     }
   }
   os_unfair_lock_unlock(&lock_);
+}
+
+- (BOOL)consumeCommandBufferOnCommit:(uintptr_t)cmdbufPtr {
+  if (!cmdbufPtr)
+    return NO;
+  BOOL had_gpu = NO;
+  uint32_t rt_cnt = 0;
+  os_unfair_lock_lock(&lock_);
+  for (NSUInteger i = 0; i < kCmdBufResidencySlots; i++) {
+    if (cmdbuf_slots_[i].cmdbuf_ptr == cmdbufPtr) {
+      had_gpu = cmdbuf_slots_[i].had_gpu_encoder;
+      rt_cnt = (uint32_t)cmdbuf_slots_[i].active_rt_count;
+      [self _clearSlotActiveRTsUnderLock:&cmdbuf_slots_[i]];
+      cmdbuf_slots_[i].cmdbuf_ptr = 0;
+      cmdbuf_slots_[i].applied_gen = 0;
+      cmdbuf_slots_[i].applied_ro_gen = 0;
+      break;
+    }
+  }
+  os_unfair_lock_unlock(&lock_);
+  if (had_gpu)
+    atomic_store_explicit(&last_active_rt_count_, rt_cnt, memory_order_relaxed);
+  return had_gpu;
 }
 
 - (struct MullionCmdBufResidencyEntry *)_findOrAllocCmdBufSlotUnderLock:(uintptr_t)cmdbufPtr {
@@ -1038,22 +1090,104 @@ struct MullionCmdBufResidencyEntry {
       empty_idx = i;
   }
   NSUInteger target = (empty_idx < kCmdBufResidencySlots) ? empty_idx : (cmdbuf_cursor_++ % kCmdBufResidencySlots);
+  [self _clearSlotActiveRTsUnderLock:&cmdbuf_slots_[target]];
   cmdbuf_slots_[target].cmdbuf_ptr = cmdbufPtr;
   cmdbuf_slots_[target].applied_gen = 0;
   cmdbuf_slots_[target].applied_ro_gen = 0;
   return &cmdbuf_slots_[target];
 }
 
+- (void)_appendActiveRTUnderLock:(struct MullionCmdBufResidencyEntry *)slot resource:(id<MTLResource>)res {
+  if (!res)
+    return;
+  for (NSUInteger i = 0; i < slot->active_rt_count; i++) {
+    if (slot->active_rts[i] == res)
+      return;
+  }
+  if (slot->active_rt_count == slot->active_rt_cap) {
+    NSUInteger next_cap = slot->active_rt_cap ? slot->active_rt_cap * 2 : 32;
+    id<MTLResource> *next_buf = (id<MTLResource> *)realloc(slot->active_rts, sizeof(id<MTLResource>) * next_cap);
+    if (!next_buf)
+      return;
+    slot->active_rts = next_buf;
+    slot->active_rt_cap = next_cap;
+  }
+  slot->active_rts[slot->active_rt_count++] = [res retain];
+}
+
+- (void)recordActiveRTTexture:(id<MTLTexture>)tex forCommandBuffer:(uintptr_t)cmdbufPtr {
+  if (!tex || !cmdbufPtr)
+    return;
+  id<MTLTexture> parent = [tex parentTexture];
+  BOOL add_tex = ((tex.usage & MTLTextureUsageRenderTarget) != 0 &&
+                  (tex.usage & MTLTextureUsageShaderRead) != 0 &&
+                  (tex.usage & MTLTextureUsageShaderWrite) == 0);
+  BOOL add_parent = (parent != nil &&
+                     (parent.usage & MTLTextureUsageRenderTarget) != 0 &&
+                     (parent.usage & MTLTextureUsageShaderRead) != 0 &&
+                     (parent.usage & MTLTextureUsageShaderWrite) == 0);
+  if (!add_tex && !add_parent)
+    return;
+  os_unfair_lock_lock(&lock_);
+  if (set_count_ > 0) {
+    struct MullionCmdBufResidencyEntry *slot = [self _findOrAllocCmdBufSlotUnderLock:cmdbufPtr];
+    if (add_tex)
+      [self _appendActiveRTUnderLock:slot resource:tex];
+    if (add_parent)
+      [self _appendActiveRTUnderLock:slot resource:parent];
+  }
+  os_unfair_lock_unlock(&lock_);
+}
+
+- (BOOL)shouldAttachAsyncGpuSample {
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  uint64_t prev = atomic_load_explicit(&last_async_gpu_sample_ns_, memory_order_relaxed);
+  if (prev != 0 && now - prev < 200000000ULL)
+    return NO;
+  return atomic_compare_exchange_strong_explicit(
+      &last_async_gpu_sample_ns_, &prev, now, memory_order_relaxed, memory_order_relaxed);
+}
+
+- (void)recordAsyncGpuTimeNs:(uint64_t)gpuNs {
+  if (!gpuNs)
+    return;
+  uint64_t prev = atomic_load_explicit(&async_gpu_ema_ns_, memory_order_relaxed);
+  uint64_t next = prev ? ((prev * 3 + gpuNs) / 4) : gpuNs;
+  atomic_store_explicit(&async_gpu_ema_ns_, next, memory_order_relaxed);
+}
+
 - (void)_decideApplyUnderLock:(uintptr_t)cmdbufPtr
                          mode:(int)mode
              outApplyWritable:(BOOL *)outApplyWritable
-             outApplyReadOnly:(BOOL *)outApplyReadOnly {
+             outApplyReadOnly:(BOOL *)outApplyReadOnly
+                 outActiveRTs:(id<MTLResource> **)outActiveRTs
+             outActiveRTCount:(NSUInteger *)outActiveRTCount
+                     stackBuf:(id<MTLResource> *)stackBuf
+                     stackCap:(NSUInteger)stackCap {
+  struct MullionCmdBufResidencyEntry *slot = cmdbufPtr ? [self _findOrAllocCmdBufSlotUnderLock:cmdbufPtr] : NULL;
+  if (slot)
+    slot->had_gpu_encoder = YES;
+  if (outActiveRTs && outActiveRTCount) {
+    *outActiveRTs = NULL;
+    *outActiveRTCount = 0;
+    if (slot && slot->active_rt_count > 0) {
+      NSUInteger cnt = slot->active_rt_count;
+      id<MTLResource> *dst = (cnt <= stackCap && stackBuf)
+                                 ? stackBuf
+                                 : (id<MTLResource> *)malloc(sizeof(id<MTLResource>) * cnt);
+      if (dst) {
+        for (NSUInteger i = 0; i < cnt; i++)
+          dst[i] = [slot->active_rts[i] retain];
+        *outActiveRTs = dst;
+        *outActiveRTCount = cnt;
+      }
+    }
+  }
   if (mode == 2 || !cmdbufPtr) {
     *outApplyWritable = YES;
     *outApplyReadOnly = YES;
     return;
   }
-  struct MullionCmdBufResidencyEntry *slot = [self _findOrAllocCmdBufSlotUnderLock:cmdbufPtr];
   if (mode == 0) {
     BOOL need_all = (slot->applied_gen != merged_gen_);
     if (need_all) {
@@ -1074,9 +1208,17 @@ struct MullionCmdBufResidencyEntry {
 - (MullionResidencySnapshot *)copyMergedSnapshotForCommandBuffer:(uintptr_t)cmdbufPtr
                                                             mode:(int)mode
                                                 outApplyWritable:(BOOL *)outApplyWritable
-                                                outApplyReadOnly:(BOOL *)outApplyReadOnly {
+                                                outApplyReadOnly:(BOOL *)outApplyReadOnly
+                                                    outActiveRTs:(id<MTLResource> **)outActiveRTs
+                                                outActiveRTCount:(NSUInteger *)outActiveRTCount
+                                                        stackBuf:(id<MTLResource> *)stackBuf
+                                                        stackCap:(NSUInteger)stackCap {
   *outApplyWritable = NO;
   *outApplyReadOnly = NO;
+  if (outActiveRTs)
+    *outActiveRTs = NULL;
+  if (outActiveRTCount)
+    *outActiveRTCount = 0;
   os_unfair_lock_lock(&lock_);
   if (set_count_ == 0) {
     os_unfair_lock_unlock(&lock_);
@@ -1087,7 +1229,14 @@ struct MullionCmdBufResidencyEntry {
     uint64_t gen = [single generation];
     uint64_t ro_gen = [single readonlyGeneration];
     if (merged_ && last_gens_[0] == gen) {
-      [self _decideApplyUnderLock:cmdbufPtr mode:mode outApplyWritable:outApplyWritable outApplyReadOnly:outApplyReadOnly];
+      [self _decideApplyUnderLock:cmdbufPtr
+                             mode:mode
+                 outApplyWritable:outApplyWritable
+                 outApplyReadOnly:outApplyReadOnly
+                     outActiveRTs:outActiveRTs
+                 outActiveRTCount:outActiveRTCount
+                         stackBuf:stackBuf
+                         stackCap:stackCap];
       if (!*outApplyWritable && !*outApplyReadOnly) {
         os_unfair_lock_unlock(&lock_);
         return nil;
@@ -1114,7 +1263,14 @@ struct MullionCmdBufResidencyEntry {
       atomic_fetch_add_explicit(&snapshot_rebuilds_, 1, memory_order_relaxed);
     }
     if (fresh)
-      [self _decideApplyUnderLock:cmdbufPtr mode:mode outApplyWritable:outApplyWritable outApplyReadOnly:outApplyReadOnly];
+      [self _decideApplyUnderLock:cmdbufPtr
+                             mode:mode
+                 outApplyWritable:outApplyWritable
+                 outApplyReadOnly:outApplyReadOnly
+                     outActiveRTs:outActiveRTs
+                 outActiveRTCount:outActiveRTCount
+                         stackBuf:stackBuf
+                         stackCap:stackCap];
     os_unfair_lock_unlock(&lock_);
     [old release];
     return fresh;
@@ -1128,7 +1284,14 @@ struct MullionCmdBufResidencyEntry {
     }
   }
   if (!changed) {
-    [self _decideApplyUnderLock:cmdbufPtr mode:mode outApplyWritable:outApplyWritable outApplyReadOnly:outApplyReadOnly];
+    [self _decideApplyUnderLock:cmdbufPtr
+                           mode:mode
+               outApplyWritable:outApplyWritable
+               outApplyReadOnly:outApplyReadOnly
+                   outActiveRTs:outActiveRTs
+               outActiveRTCount:outActiveRTCount
+                       stackBuf:stackBuf
+                       stackCap:stackCap];
     if (!*outApplyWritable && !*outApplyReadOnly) {
       os_unfair_lock_unlock(&lock_);
       return nil;
@@ -1206,7 +1369,14 @@ struct MullionCmdBufResidencyEntry {
     atomic_fetch_add_explicit(&snapshot_rebuilds_, 1, memory_order_relaxed);
   }
   if (fresh)
-    [self _decideApplyUnderLock:cmdbufPtr mode:mode outApplyWritable:outApplyWritable outApplyReadOnly:outApplyReadOnly];
+    [self _decideApplyUnderLock:cmdbufPtr
+                           mode:mode
+               outApplyWritable:outApplyWritable
+               outApplyReadOnly:outApplyReadOnly
+                   outActiveRTs:outActiveRTs
+               outActiveRTCount:outActiveRTCount
+                       stackBuf:stackBuf
+                       stackCap:stackCap];
   os_unfair_lock_unlock(&lock_);
   [old release];
   free(local_gens);
@@ -1216,7 +1386,14 @@ struct MullionCmdBufResidencyEntry {
 
 - (MullionResidencySnapshot *)copyMergedSnapshot {
   BOOL w = NO, r = NO;
-  return [self copyMergedSnapshotForCommandBuffer:0 mode:2 outApplyWritable:&w outApplyReadOnly:&r];
+  return [self copyMergedSnapshotForCommandBuffer:0
+                                             mode:2
+                                 outApplyWritable:&w
+                                 outApplyReadOnly:&r
+                                     outActiveRTs:NULL
+                                 outActiveRTCount:NULL
+                                         stackBuf:NULL
+                                         stackCap:0];
 }
 
 - (void)recordEncoderBind {
@@ -1234,9 +1411,17 @@ struct MullionCmdBufResidencyEntry {
   os_unfair_lock_unlock(&lock_);
   out->encoder_binds = atomic_load_explicit(&encoder_binds_, memory_order_relaxed);
   out->snapshot_rebuilds = atomic_load_explicit(&snapshot_rebuilds_, memory_order_relaxed);
+  out->active_rt_count = atomic_load_explicit(&last_active_rt_count_, memory_order_relaxed);
+  out->reserved_ = 0;
+  out->async_gpu_time_ns = atomic_load_explicit(&async_gpu_ema_ns_, memory_order_relaxed);
 }
 
 - (void)dealloc {
+  for (NSUInteger i = 0; i < kCmdBufResidencySlots; i++) {
+    [self _clearSlotActiveRTsUnderLock:&cmdbuf_slots_[i]];
+    free(cmdbuf_slots_[i].active_rts);
+    cmdbuf_slots_[i].active_rts = NULL;
+  }
   for (NSUInteger i = 0; i < set_count_; i++)
     [sets_[i] release];
   free(sets_);
@@ -1359,6 +1544,72 @@ clear_cmdbuf_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> 
 }
 
 static void
+prepare_commit_fallback_residency(id<MTLCommandQueue> queue, id<MTLCommandBuffer> cmdbuf) {
+  if (!queue || !cmdbuf)
+    return;
+  static int hud_async_enabled = -1;
+  if (hud_async_enabled < 0) {
+    const char *mtl_hud = getenv("MTL_HUD_ENABLED");
+    const char *hud_log = getenv("MULLION_HUD_LOG");
+    const char *hud_ext = getenv("MULLION_HUD_EXTENDED");
+    BOOL enabled = ((mtl_hud && strcmp(mtl_hud, "1") == 0) || (hud_log && strcmp(hud_log, "1") == 0)) &&
+                   (!hud_ext || strcmp(hud_ext, "0") != 0);
+    hud_async_enabled = enabled ? 1 : 0;
+  }
+  MullionQueueResidencyState *state = get_queue_residency_state(queue, hud_async_enabled ? YES : NO);
+  if (!state)
+    return;
+  BOOL had_gpu = [state consumeCommandBufferOnCommit:(uintptr_t)cmdbuf];
+  if (hud_async_enabled && had_gpu && [state shouldAttachAsyncGpuSample]) {
+    MullionQueueResidencyState *retained_state = [state retain];
+    [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+      if (cb.status == MTLCommandBufferStatusCompleted) {
+        CFTimeInterval start = cb.GPUStartTime;
+        CFTimeInterval end = cb.GPUEndTime;
+        if (end > start) {
+          uint64_t ns = (uint64_t)((end - start) * 1e9);
+          [retained_state recordAsyncGpuTimeNs:ns];
+        }
+      }
+      [retained_state release];
+    }];
+  }
+  [state release];
+}
+
+static void
+record_cmdbuf_active_rt_descriptor(id<MTLCommandBuffer> cmdbuf, MTLRenderPassDescriptor *desc) {
+  if (!cmdbuf || !desc)
+    return;
+  MullionQueueResidencyState *state = get_queue_residency_state([cmdbuf commandQueue], NO);
+  if (!state)
+    return;
+  uintptr_t cb_ptr = (uintptr_t)cmdbuf;
+  for (NSUInteger i = 0; i < 8; i++) {
+    MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[i];
+    if (!att)
+      continue;
+    if (att.texture)
+      [state recordActiveRTTexture:att.texture forCommandBuffer:cb_ptr];
+    if (att.resolveTexture)
+      [state recordActiveRTTexture:att.resolveTexture forCommandBuffer:cb_ptr];
+  }
+  if (desc.depthAttachment) {
+    if (desc.depthAttachment.texture)
+      [state recordActiveRTTexture:desc.depthAttachment.texture forCommandBuffer:cb_ptr];
+    if (desc.depthAttachment.resolveTexture)
+      [state recordActiveRTTexture:desc.depthAttachment.resolveTexture forCommandBuffer:cb_ptr];
+  }
+  if (desc.stencilAttachment) {
+    if (desc.stencilAttachment.texture)
+      [state recordActiveRTTexture:desc.stencilAttachment.texture forCommandBuffer:cb_ptr];
+    if (desc.stencilAttachment.resolveTexture)
+      [state recordActiveRTTexture:desc.stencilAttachment.resolveTexture forCommandBuffer:cb_ptr];
+  }
+  [state release];
+}
+
+static void
 apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
   if (!cmdbuf || !encoder)
     return;
@@ -1379,11 +1630,18 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
   }
   BOOL apply_writable = NO;
   BOOL apply_readonly = NO;
+  id<MTLResource> active_stack[128];
+  id<MTLResource> *active_rts = NULL;
+  NSUInteger active_rt_count = 0;
   MullionResidencySnapshot *snap =
       [state copyMergedSnapshotForCommandBuffer:(uintptr_t)cmdbuf
                                            mode:residency_mode
                                outApplyWritable:&apply_writable
-                               outApplyReadOnly:&apply_readonly];
+                               outApplyReadOnly:&apply_readonly
+                                   outActiveRTs:&active_rts
+                               outActiveRTCount:&active_rt_count
+                                       stackBuf:active_stack
+                                       stackCap:128];
   if (snap) {
     if (kind == 0) {
       id<MTLRenderCommandEncoder> render = (id<MTLRenderCommandEncoder>)encoder;
@@ -1394,6 +1652,11 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
       if (apply_writable && snap->writable_count)
         [render useResources:snap->writable_resources
                        count:snap->writable_count
+                       usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
+                      stages:stages];
+      if (apply_writable && active_rt_count)
+        [render useResources:active_rts
+                       count:active_rt_count
                        usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
                       stages:stages];
       if (apply_readonly && snap->readonly_count)
@@ -1409,6 +1672,10 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
         [compute useResources:snap->writable_resources
                         count:snap->writable_count
                         usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+      if (apply_writable && active_rt_count)
+        [compute useResources:active_rts
+                        count:active_rt_count
+                        usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
       if (apply_readonly && snap->readonly_count)
         [compute useResources:snap->readonly_resources
                         count:snap->readonly_count
@@ -1421,6 +1688,10 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
         [accel useResources:snap->writable_resources
                       count:snap->writable_count
                       usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+      if (apply_writable && active_rt_count)
+        [accel useResources:active_rts
+                      count:active_rt_count
+                      usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
       if (apply_readonly && snap->readonly_count)
         [accel useResources:snap->readonly_resources
                       count:snap->readonly_count
@@ -1428,6 +1699,12 @@ apply_fallback_residency(id<MTLCommandBuffer> cmdbuf, id encoder, int kind) {
     }
     [state recordEncoderBind];
     [snap release];
+  }
+  if (active_rts) {
+    for (NSUInteger i = 0; i < active_rt_count; i++)
+      [active_rts[i] release];
+    if (active_rts != active_stack)
+      free(active_rts);
   }
   [state release];
 }
@@ -1629,6 +1906,7 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
     samples.endOfFragmentSampleIndex = sample->end_of_encoder_sample_index;
   }
   id<MTLRenderCommandEncoder> encoder = [cmdbuf renderCommandEncoderWithDescriptor:descriptor];
+  record_cmdbuf_active_rt_descriptor(cmdbuf, descriptor);
   apply_fallback_residency(cmdbuf, encoder, 0);
   if (sample && sample->sample_buffer && !stage_sampling &&
       [cmdbuf.device supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary]) {

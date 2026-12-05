@@ -452,17 +452,32 @@ public:
                                              : storage->allocate(flags));
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
-      // On non-Apple7 GPUs using fallback useHeaps:/useResources:, Metal's useHeap: covers placed
-      // read-only and ShaderWrite-only (non-RT) textures/buffers natively (verified 0 mismatches under
-      // default & MTL_DEBUG_LAYER=1), while RenderTarget/DepthStencil attachments require explicit
-      // per-encoder useResources: (F7A/F7B). Keep linear_atomic64 textures registered explicitly as well.
-      const bool needs_placed_residency =
+      // On non-Apple7 GPUs using fallback useHeaps:/useResources:, only shader-writable resources
+      // (UAV / linear_atomic64) need global per-encoder Read|Write registration. Committed pure-SRV
+      // textures and non-UAV RT/DS textures with ShaderRead register in the once-per-cmdbuf read-only
+      // set (verified 0 mismatches across cross-CB reads under default & MTL_DEBUG_LAYER=1), and
+      // winemetal_unix automatically promotes active RenderPass RT|ShaderRead attachments to
+      // per-encoder useResources: for the lifetime of that command buffer.
+      const bool is_shader_writable =
+          linear_atomic64 || ((texture_info.usage & WMTTextureUsageShaderWrite) != 0);
+      const bool is_rt_shader_read =
+          (texture_info.usage & WMTTextureUsageRenderTarget) != 0 &&
+          (texture_info.usage & WMTTextureUsageShaderRead) != 0;
+      const bool needs_placed_writable =
           placed_on_metal_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
-          (texture_info.usage & WMTTextureUsageRenderTarget) != 0;
-      if (!placed_on_metal_heap || needs_placed_residency || linear_atomic64) {
+          (texture_info.usage & WMTTextureUsageRenderTarget) != 0 && is_shader_writable;
+      const bool needs_placed_rt_readonly =
+          placed_on_metal_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
+          is_rt_shader_read && !is_shader_writable;
+      if ((!placed_on_metal_heap && is_shader_writable) || needs_placed_writable || linear_atomic64) {
         device_->RegisterResidency(storage->current()->texture());
         if (storage->current()->buffer())
           device_->RegisterResidency(storage->current()->buffer());
+        residency_registered_ = true;
+      } else if (!placed_on_metal_heap || needs_placed_rt_readonly) {
+        device_->RegisterReadOnlyResidency(storage->current()->texture());
+        if (storage->current()->buffer())
+          device_->RegisterReadOnlyResidency(storage->current()->buffer());
         residency_registered_ = true;
       }
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;

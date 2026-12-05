@@ -2454,8 +2454,11 @@ struct WMTFallbackResidencyStats {
   uint64_t snapshot_rebuilds;
   uint32_t writable_resource_count;
   uint32_t readonly_resource_count;
+  uint32_t active_rt_count;
+  uint32_t reserved_;
+  uint64_t async_gpu_time_ns;
 };
-STATIC_ASSERT(sizeof(struct WMTFallbackResidencyStats) == 40);
+STATIC_ASSERT(sizeof(struct WMTFallbackResidencyStats) == 56);
 
 WINEMETAL_API void WMTGetFallbackResidencyStats(obj_handle_t queue, struct WMTFallbackResidencyStats *stats_out);
 
