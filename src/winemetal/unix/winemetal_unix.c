@@ -1977,7 +1977,6 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
     samples.endOfFragmentSampleIndex = sample->end_of_encoder_sample_index;
   }
   id<MTLRenderCommandEncoder> encoder = [cmdbuf renderCommandEncoderWithDescriptor:descriptor];
-  record_cmdbuf_active_rt_descriptor(cmdbuf, descriptor);
   apply_fallback_residency(cmdbuf, encoder, 0);
   if (sample && sample->sample_buffer && !stage_sampling &&
       [cmdbuf.device supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary]) {

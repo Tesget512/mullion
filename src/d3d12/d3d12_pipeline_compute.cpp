@@ -105,7 +105,7 @@ public:
       info.compute_function = cs_func;
       static const bool always_icb = env::getEnvVar("MULLION_COMPUTE_ICB_ALWAYS") == "1";
       info.support_indirect_command_buffers =
-          metal.supportsFamily(WMTGPUFamilyApple7) || always_icb;
+          metal.supportsFamily(WMTGPUFamilyApple7) || always_icb || groups_work_together;
       if (!info.support_indirect_command_buffers)
         compute_function = cs_func;
 

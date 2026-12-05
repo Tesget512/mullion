@@ -3244,11 +3244,6 @@ public:
     }));
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
-    constexpr auto compute_reads =
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
-    constexpr uint32_t full_scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
-    static const bool barrier_opt = env::getEnvVar("MULLION_COMPUTE_BARRIER_OPT") != "0";
     // Metal orders passes that reach one memory through a reserved buffer and through another resource only with
     // what the queue encodes for an aliasing barrier between them (EncoderType::Settle; d3d12_sparse_remap)
     if (std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
@@ -3280,40 +3275,17 @@ public:
                                                                             : nullptr);
       if (ordered)
         continue;
-      auto resource_scope = [&](ID3D12Resource *resource) -> uint32_t {
-        if (!barrier_opt || !resource)
-          return full_scope;
-        return static_cast<MTLD3D12Resource *>(resource)->texture ? WMTBarrierScopeTextures : WMTBarrierScopeBuffers;
-      };
       // a UAV barrier orders UAV accesses alone: a render pass whose draws used none keeps going, as a dispatch's would
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && allocator_->encoder_current &&
           allocator_->encoder_current->type == EncoderType::Render &&
           allocator_->encoder_current != uav_draw_pass_) {
-        ordered = Order(false, true, resource_scope(barrier.UAV.pResource));
+        ordered = Order(false, true);
         continue;
       }
       bool other = barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       auto &states = barrier.Transition;
-      bool compute_order = true;
-      uint32_t compute_scope = full_scope;
-      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
-        compute_scope = resource_scope(barrier.UAV.pResource);
-      } else if (!other) {
-        if (barrier_opt && (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)) {
-          compute_order = false;
-        } else if (barrier_opt) {
-          bool before_uav = (states.StateBefore & uav) != 0;
-          bool into_uav_from_compute =
-              (states.StateAfter & uav) != 0 &&
-              (states.StateBefore == D3D12_RESOURCE_STATE_COMMON || (states.StateBefore & compute_reads) != 0);
-          compute_order = before_uav || into_uav_from_compute;
-        } else {
-          compute_order = ((states.StateBefore | states.StateAfter) & uav) != 0;
-        }
-        compute_scope = resource_scope(states.pResource);
-      }
       ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)),
-                      compute_order, compute_scope);
+                      other || ((states.StateBefore | states.StateAfter) & uav));
     }
   };
 
