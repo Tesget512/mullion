@@ -116,31 +116,16 @@ struct RenderEncoderStencilAttachmentData {
   uint8_t clear_stencil;
 };
 
-// a render pass's compute-tessellated draws (TessellationPass), gathered while it is recorded: the records and where
-// each draw's indices are to be, each draw's patches after the draws' before it, what a patch slot and a pass have
-// made at the most in passes before, and the most the draws can make, which tell whether a draw needs a mesh draw
-// where the arena has no room and size the arena once the pass ends
-struct TessellationBatch {
-  struct Draw {
-    TessellationDraw record;
-    // its draw and its binding of the points, which take the arena's place and the buffer that covers it once the
-    // pass ends (FinishTessellation)
-    struct wmtcmd_render_draw_indexed_indirect *indexed;
-    struct wmtcmd_render_setbuffer *points;
-    Draw *next;
-  } *first = nullptr, **last = &first;
-  uint32_t draws = 0, patches = 0;
-  // the buffer over the arguments its first draw's hull kernel writes through (FinishTessellation)
-  obj_handle_t heap = 0;
-  uint32_t slot_points = 0, slot_indices = 0, pass_points = 0, pass_indices = 0;
-  uint64_t most_points = 0, most_indices = 0;
-
-  // the arena's room for the slots so far: as much as they make at what a slot has made, no more than a pass has
-  // made, they can make, or a pass takes
-  uint32_t
-  Room(uint32_t slot, uint32_t pass, uint64_t most, uint32_t cap) const {
-    return std::min({uint64_t(patches) * slot, uint64_t(pass), most, uint64_t(cap)});
-  }
+// a run of PipelineStatisticsResult in one GPU heap buffer: `used` of `capacity` are the pass's draws'. A pass starts
+// with a small block and each next one doubles up to kCapacity, so a pass of a few draws does not take 56 KB of the
+// recording arena (a list of hundreds of passes would not fit)
+struct StatisticsBlock {
+  static constexpr uint32_t kFirstCapacity = 16;
+  static constexpr uint32_t kCapacity = 1024;
+  obj_handle_t buffer;
+  uint64_t offset, address;
+  uint32_t used, capacity;
+  StatisticsBlock *next;
 };
 
 struct RenderEncoderData : EncoderData {
@@ -164,11 +149,8 @@ struct RenderEncoderData : EncoderData {
   // compute commands that run before the pass: the resolvers of its indirect commands, whose commands it then runs
   wmtcmd_compute_nop before_head{WMTComputeCommandNop};
   wmtcmd_base *before_tail = (wmtcmd_base *)&before_head;
-  // its compute-tessellated draws, until the pass ends (FinishTessellation)
-  TessellationBatch *tessellation = nullptr;
-  // its draws read through other buffers over the arguments what its tessellation's kernels wrote
-  // (FinishTessellation): the pass begins with a barrier that shows it
-  bool order_aliases = false;
+  // the pass's draw statistics counters, in blocks the pass zeroes together before it runs (FinishStatistics)
+  struct StatisticsBlock *statistics = nullptr, *statistics_last = nullptr;
   // MULLION_D3D12_GPU_ERRORS: where each of the pass's indirect commands' resolvers keeps its largest numbers
   struct Most {
     const uint32_t *words;
@@ -245,13 +227,16 @@ struct PredicateEncoderData : EncoderData {
   EncoderData *end;
 };
 
-// MetalFX temporal upscaling (`temporal`), or temporal denoised upscaling (`denoised`, its inputs in `denoise`)
+// MetalFX temporal upscaling (`temporal`), temporal denoised upscaling (`denoised`, its inputs in `denoise`), or frame
+// interpolation (`interpolator`, its inputs in `interpolate`)
 struct UpscaleEncoderData : EncoderData {
   Rc<TemporalScaler> temporal;
   Rc<DenoisedScaler> denoised;
-  WMT::Texture color, output, depth, motion, exposure;
+  Rc<FrameInterpolator> interpolator;
+  WMT::Texture color, output, depth, motion, exposure, reactive;
   WMTFXTemporalScalerProps props;
   WMTFXDenoisedScaleArgs denoise;
+  WMTFXFrameInterpolateArgs interpolate;
 };
 
 // a command on acceleration structures that cannot be recorded when the application records it: a deserializing

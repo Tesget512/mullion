@@ -18,7 +18,11 @@
 
 #include "mullion_fence.hpp"
 #include "log/log.hpp"
+#include "util_env.hpp"
+#include <array>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace mullion {
 
@@ -102,8 +106,101 @@ sessionName(const WCHAR *name, std::wstring &buffer, UNICODE_STRING &string, OBJ
   attributes.ObjectName = &string;
 }
 
+namespace {
+
+// a shared fence stays openable while the handle shareHandle made is open, as on Windows, even once its objects are
+// released: its event, and with it its launchd name, is kept until that handle is closed. nothing tells a process that
+// a handle was closed, so a thread looks at each kept handle once a second; a handle closed and made again for other
+// data no longer maps this fence. the leak d3d12_shared_names bounds is a name that outlives its handle and objects.
+// Windows keeps the fence while any handle to it is open: here a duplicate of that handle, in this process or another,
+// or one opened by name, keeps it only while the handle shareHandle made is open too. a handle of our own would keep a
+// named share's name after the program closed its last one, so a new share of that name would fail
+struct RetainedSharedFence {
+  HANDLE handle;
+  WMT::Reference<WMT::SharedEvent> event;
+  std::array<char, 54> name;
+};
+
+bool
+sharedHandleAlive(const RetainedSharedFence &fence) {
+  auto *data =
+      static_cast<const SharedFenceData *>(MapViewOfFile(fence.handle, FILE_MAP_READ, 0, 0, sizeof(SharedFenceData)));
+  if (!data)
+    return false;
+  bool alive = !memcmp(data->tag, shared_fence_tag, sizeof(shared_fence_tag)) &&
+               !memcmp(data->mach_port_name, fence.name.data(), fence.name.size());
+  UnmapViewOfFile(data);
+  return alive;
+}
+
+struct Retained {
+  std::mutex mutex;
+  std::vector<RetainedSharedFence> fences;
+  bool sweeping = false;
+};
+
+// never destroyed: the thread may still look at it while the process exits
+Retained &
+retained() {
+  static auto *instance = new Retained;
+  return *instance;
+}
+
+void
+sweep() {
+  env::setThreadName("mullion-shared-fences");
+  auto &r = retained();
+  for (bool sweeping = true; sweeping;) {
+    Sleep(1000);
+    std::lock_guard lock(r.mutex);
+    std::erase_if(r.fences, [](const RetainedSharedFence &fence) { return !sharedHandleAlive(fence); });
+    sweeping = r.sweeping = !r.fences.empty();
+  }
+}
+
+// the thread runs this module's code, and a program may unload the DLL while a handle is open: from the first kept
+// fence on, the module stays
+bool
+pinned() {
+  static const bool pin = [] {
+    HMODULE module;
+    return GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&sweep),
+        &module
+    );
+  }();
+  return pin;
+}
+
+void
+retainSharedFence(HANDLE handle, WMT::SharedEvent event, const char (&event_name)[54]) {
+  if (!pinned()) {
+    WARN("shareHandle: the fence opens only while one of its objects lives: its module cannot be kept loaded");
+    return;
+  }
+  auto &r = retained();
+  std::lock_guard lock(r.mutex);
+  RetainedSharedFence fence{handle, WMT::Reference<WMT::SharedEvent>(event), {}};
+  memcpy(fence.name.data(), event_name, fence.name.size());
+  r.fences.push_back(std::move(fence));
+  if (r.sweeping)
+    return;
+  try {
+    mullion::thread(sweep).detach();
+    r.sweeping = true;
+  } catch (const MTLD3DError &) {
+    WARN("shareHandle: the fence opens only while one of its objects lives: no thread to look at its handle");
+    r.fences.pop_back();
+  }
+}
+
+} // namespace
+
 HRESULT
-shareHandle(const char (&event_name)[54], const SECURITY_ATTRIBUTES *attributes, const WCHAR *name, HANDLE *handle) {
+shareHandle(
+    WMT::SharedEvent event, const char (&event_name)[54], const SECURITY_ATTRIBUTES *attributes, const WCHAR *name,
+    HANDLE *handle
+) {
   if (name && wcslen(name) > MAX_PATH)
     return DXGI_ERROR_INVALID_CALL;
   HANDLE mapping = CreateFileMappingW(
@@ -130,6 +227,7 @@ shareHandle(const char (&event_name)[54], const SECURITY_ATTRIBUTES *attributes,
   memcpy(data->mach_port_name, event_name, sizeof(event_name));
   UnmapViewOfFile(data);
   *handle = mapping;
+  retainSharedFence(mapping, event, event_name);
   return S_OK;
 }
 

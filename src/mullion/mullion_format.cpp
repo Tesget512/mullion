@@ -1450,6 +1450,27 @@ MTLGetUnsignedIntegerFormat(WMTPixelFormat format) {
   return WMTPixelFormatInvalid;
 };
 
+WMTPixelFormat
+MTLGetTexelBitsFormat(WMTPixelFormat format) {
+  format = WMTPixelFormat(ORIGINAL_FORMAT(format));
+  if (auto own = MTLGetUnsignedIntegerFormat(format); own != WMTPixelFormatInvalid)
+    return own;
+  switch (MTLGetTexelSize(format)) {
+  case 1:
+    return WMTPixelFormatR8Uint;
+  case 2:
+    return WMTPixelFormatR16Uint;
+  case 4:
+    return WMTPixelFormatR32Uint;
+  case 8:
+    return WMTPixelFormatRG32Uint;
+  case 16:
+    return WMTPixelFormatRGBA32Uint;
+  default:
+    return WMTPixelFormatInvalid;
+  }
+}
+
 bool
 IsUnorm8RenderTargetFormat(WMTPixelFormat format) {
   switch (format) {
@@ -1471,6 +1492,23 @@ IsUnorm8RenderTargetFormat(WMTPixelFormat format) {
     break;
   }
   return false;
+}
+
+WMTPixelFormat
+MotionVectorFormat(WMTPixelFormat format) {
+  switch (format) {
+  case WMTPixelFormatRG16Uint:
+  case WMTPixelFormatRG16Float:
+    return WMTPixelFormatRG16Float;
+  case WMTPixelFormatRG32Uint:
+  case WMTPixelFormatRG32Float:
+    return WMTPixelFormatRG32Float;
+  case WMTPixelFormatRGBA16Uint:
+  case WMTPixelFormatRGBA16Float:
+    return WMTPixelFormatRGBA16Float;
+  default:
+    return WMTPixelFormatInvalid;
+  }
 }
 
 bool

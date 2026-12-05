@@ -17,6 +17,28 @@
 
 namespace mullion {
 
+// binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident
+template <typename Emit>
+void EncodePipelineStatisticsBinding(Emit emit, obj_handle_t buffer, uint64_t offset, bool first_in_block) {
+  if (first_in_block) {
+    auto &resource = emit.template operator()<wmtcmd_render_useresource>();
+    resource.type = WMTRenderCommandUseResource;
+    resource.resource = buffer;
+    resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
+    resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
+  }
+  auto &pixel = emit.template operator()<wmtcmd_render_setbuffer>();
+  pixel.type = WMTRenderCommandSetFragmentBuffer;
+  pixel.buffer = buffer;
+  pixel.offset = offset;
+  pixel.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
+  auto &geometry = emit.template operator()<wmtcmd_render_setbuffer>();
+  geometry.type = WMTRenderCommandSetMeshBuffer;
+  geometry.buffer = buffer;
+  geometry.offset = offset;
+  geometry.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
+}
+
 template <typename Emit>
 void EncodePipelineStatisticsDraw(Emit emit, WMT::RenderPipelineState count, WMT::RenderPipelineState restore,
                                   WMT::Buffer arguments, uint64_t offset, WMT::Buffer result, uint64_t result_offset,
@@ -92,6 +114,113 @@ EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
     v.width *= factor, v.height *= factor;
   }
   return float(1 / factor);
+}
+
+// the unit DepthBias counts of a depth stencil view's format, SM50_CONSERVATIVE_VIEWPORTS' bias: a UNORM format's least
+// value above 0, or 0 for a floating point format, whose unit is 2^(exponent of the primitive's largest |z| - 23)
+// (D3D11.3 15.10). with no depth stencil view 15.10 takes the UNORM formula and names no r (Vulkan's is poison): the
+// float one is used, as z reaches the pixel shader as a float (16.3.1), a choice no reference settles
+inline float
+DepthBiasUnit(DXGI_FORMAT format) {
+  switch (format) {
+  case DXGI_FORMAT_D16_UNORM:
+  case DXGI_FORMAT_R16_TYPELESS:
+  case DXGI_FORMAT_R16_UNORM:
+    return float(1.0 / 65535);
+  case DXGI_FORMAT_D24_UNORM_S8_UINT:
+  case DXGI_FORMAT_R24G8_TYPELESS:
+  case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    return float(1.0 / 16777215);
+  default:
+    return 0;
+  }
+}
+
+// how a depth attachment's format takes Direct3D's depth bias (D3D11.3 15.10) on Metal, as measured on an M5 Pro
+// (setDepthBias read back per format): Depth32Float takes it by the same float formula; Depth16Unorm adds one unit
+// more toward DepthBias's sign, or up for a slope scale alone, unless the clamp limits the bias; D24, kept in
+// Depth32Float, wants the UNORM unit, which Metal has no state for
+enum class DepthBiasFormat : uint8_t { Float, Unorm16, Unorm24 };
+
+inline DepthBiasFormat
+DepthBiasFormatOf(DXGI_FORMAT format) {
+  switch (format) {
+  case DXGI_FORMAT_D16_UNORM:
+    return DepthBiasFormat::Unorm16;
+  case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    return DepthBiasFormat::Unorm24;
+  default:
+    return DepthBiasFormat::Float;
+  }
+}
+
+// what Metal is given for a depth bias. `offset` is added to the viewports' depth range: D24's constant bias with depth
+// clip on, which Metal places exactly as float32(z + DepthBias * r) since it takes the range in double
+struct MetalDepthBias {
+  float bias = 0, slope = 0, clamp = 0, offset = 0;
+  bool operator==(const MetalDepthBias &) const = default;
+};
+
+// `biased` is false where points or lines rasterize, which take no depth bias (15.10); Metal biases only triangles.
+// `clamped` where Metal clamps depth to the viewports' range rather than clipping it (depth clip off)
+inline MetalDepthBias
+ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, bool biased, bool clamped) {
+  if (!biased)
+    return {};
+  // D3D12's constant is a float. a NaN one makes the bias NaN whatever the slope, which a clamp replaces (3.1's min)
+  // and which otherwise clamps to MinDepth; an infinite one passes any finite bias. each becomes the largest finite
+  // constant of its sign, which Metal and the viewports' range take as they would the infinite one, where an infinite
+  // range would not be finite (d3d12_depth_bias_dynamic)
+  if (std::isnan(bias)) {
+    bias = clamp != 0 ? std::copysign(FLT_MAX, clamp) : -FLT_MAX;
+    slope = 0;
+  }
+  bias = std::fmin(std::fmax(bias, -FLT_MAX), FLT_MAX);
+  // a denormal in state "may or may not be flushed" (D3D11.3 3.1); Metal's D16 takes even one as a slope
+  if (std::fpclassify(slope) == FP_SUBNORMAL)
+    slope = 0;
+  // an infinite or NaN slope scale makes the bias NaN on a flat primitive (inf * 0), and z + NaN clamps to MinDepth
+  // under 3.1's min and max. Metal writes 1 there, but its clamp keeps NaN out as D3D's does: with no clamp asked
+  // for, the most negative one stands for none, which no finite bias reaches
+  auto none = [&](float c) { return c == 0 && !std::isfinite(slope) ? -FLT_MAX : c; };
+  switch (format) {
+  case DepthBiasFormat::Float:
+    return {bias, slope, none(clamp)};
+  case DepthBiasFormat::Unorm16: {
+    // Metal's unit more toward sign(bias) follows the sign of what it is given, so it is given one unit less; a bias
+    // of one unit or less keeps a sliver of its sign. a slope scale alone keeps Metal's unit up: there is no value
+    // that cancels it
+    float given = std::abs(bias) > 1 ? bias - std::copysign(1.0f, bias)
+                  : std::abs(bias) >= 0.5f ? std::copysign(0x1p-8f, bias)
+                                            : 0;
+    return {given, slope, none(clamp)};
+  }
+  case DepthBiasFormat::Unorm24: {
+    // in clamp mode Metal clamps to the depth range the offset moved and not to [0, 1]: a range of [128, 129] stores
+    // 128 (probes/vprange.swift, lanes/2026-11-30-depth), as it clamps a written depth to it. such a pipeline takes the
+    // constant as a float format does, whose unit follows the primitive's largest depth: D24's in [0.5, 1), half of it
+    // at 0.25, twice at 1, and none at 0. in clip mode a written depth stays where it is (logs/written.log)
+    if (clamped)
+      return {bias, slope, none(clamp)};
+    // r: "the minimum representable value > 0 in the depth buffer format, converted to float32", the product in
+    // float32 (15.10). the clamp applies to constant and slope together: min(c, br + sm) = br + min(c - br, sm)
+    const float r = 1.0f / float(kD24UnormMax);
+    float offset = bias * r;
+    if (clamp > 0 || clamp < 0) {
+      float rest = clamp - offset;
+      if (clamp > 0 ? rest > 0 : rest < 0)
+        return {0, slope, rest, offset};
+      // the constant alone passes the clamp: a slope that only adds to it in the clamp's direction (or NaN, which the
+      // clamp takes) leaves the clamp itself. one against it would need min(rest, sm) with rest past zero, which
+      // Metal's clamp has no form for
+      if (!(clamp > 0 ? slope < 0 : slope > 0))
+        return {0, 0, 0, clamp};
+      return {0, slope, 0, offset};
+    }
+    return {0, slope, none(0), offset};
+  }
+  }
+  return {};
 }
 
 // what a line drawn as triangles keeps of the rasterizer state, which those of SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's
@@ -204,6 +333,14 @@ public:
   // resolve's (vs_clear_rt with fs_clear_rt_* or fs_resolve_*), made once for the device; none when Metal makes none.
   // `dsv_flag` has the planes written of a depth stencil target, depth 1 and stencil 2, and is 0 for a color target
   WMT::RenderPipelineState ClearPipeline(WMTPixelFormat format, uint32_t sample_count, uint32_t dsv_flag, bool resolve);
+  // the pipeline that draws a writable multisample texture's planes into its samples, through a view of `format`
+  // (vs_clear_rt with fs_planes_to_samples), made once for the device
+  WMT::RenderPipelineState PlanesPipeline(WMTPixelFormat format, uint32_t sample_count);
+  // stencil-only clear pipeline compatible with an already-open render pass's attachment formats (color write mask 0)
+  WMT::RenderPipelineState InPassStencilClearPipeline(
+      const std::array<WMTPixelFormat, 8> &color_formats, WMTPixelFormat depth_format, WMTPixelFormat stencil_format,
+      uint32_t sample_count
+  );
   // the depth stencil state such a pipeline writes the planes of `dsv_flag` with: depth always, stencil replaced
   WMT::DepthStencilState ClearDepthStencilState(uint32_t dsv_flag);
 
@@ -230,6 +367,25 @@ private:
   // every thread that records a clear or a resolve reads these, and one of them makes each
   mullion::mutex clear_mutex_;
   std::unordered_map<uint64_t, WMT::Reference<WMT::RenderPipelineState>> clear_pipelines_;
+  struct InPassStencilClearKey {
+    std::array<WMTPixelFormat, 8> colors;
+    WMTPixelFormat depth;
+    WMTPixelFormat stencil;
+    uint32_t sample_count;
+    bool operator==(const InPassStencilClearKey &) const = default;
+  };
+  struct InPassStencilClearKeyHash {
+    size_t operator()(const InPassStencilClearKey &k) const noexcept {
+      size_t h = std::hash<uint32_t>{}(k.sample_count);
+      h ^= std::hash<uint32_t>{}(uint32_t(k.depth)) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      h ^= std::hash<uint32_t>{}(uint32_t(k.stencil)) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      for (auto f : k.colors)
+        h ^= std::hash<uint32_t>{}(uint32_t(f)) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  std::unordered_map<InPassStencilClearKey, WMT::Reference<WMT::RenderPipelineState>, InPassStencilClearKeyHash>
+      in_pass_stencil_clear_pipelines_;
   WMT::Reference<WMT::DepthStencilState> clear_depth_stencil_states_[4];
   struct Unbound {
     WMT::Reference<WMT::Texture> texture;

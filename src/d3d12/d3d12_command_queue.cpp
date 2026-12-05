@@ -549,6 +549,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     return holding_ || gate_->closed;
   }
 
+  bool
+  HoldsWork() final {
+    return Holding();
+  }
+
   void
   CommitHeld() {
     env::setThreadName("mullion-held-work-thread");
@@ -1525,6 +1530,7 @@ public:
 
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
+    device_->AgeTexturePool();
     for (UINT i = 0; i < Count; i++)
       if (static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->encoder_count ==
           std::numeric_limits<size_t>::max()) {
@@ -1569,20 +1575,15 @@ public:
       if (!scope.inflight->cmdbuf)
         return;
     WMT::Reference<WMT::Buffer> sparse_mappings;
-    auto mappings = device_->SparseBufferMappings();
-    // another queue's mappings change the table, and a Wait may be for them: it is read past the Wait's fence
-    if (!mappings.empty() && gate_->closed) {
-      gate_->closed.wait(true);
-      mappings = device_->SparseBufferMappings();
-    }
-    if (!mappings.empty()) {
-      WMTBufferInfo info{mappings.size() * sizeof(mappings[0]), WMTResourceStorageModeShared};
-      sparse_mappings = device_->GetMTLDevice().newBuffer(info);
-      if (!sparse_mappings) {
+    if (device_->HasSparseBuffers()) {
+      // another queue's mappings change the table, and a Wait may be for them: it is read past the Wait's fence
+      if (gate_->closed)
+        gate_->closed.wait(true);
+      sparse_mappings = device_->SparseBufferMappingsBuffer();
+      if (!sparse_mappings && device_->HasSparseBuffers()) {
         device_->LoseDevice();
         return;
       }
-      sparse_mappings.updateContents(0, mappings.data(), info.length);
     }
     static const bool isolate = !env::getEnvVar("MULLION_D3D12_ISOLATE").empty();
     MetalCommandBuffer cmdbuf = scope.inflight->cmdbuf;
@@ -1828,12 +1829,16 @@ public:
               if (data->temporal) {
                 cmdbuf.encodeTemporalScale(
                     data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
-                    WMT::Fence{}, data->props
+                    data->reactive, WMT::Fence{}, data->props
                 );
-              } else {
+              } else if (data->denoised) {
                 auto args = data->denoise;
                 args.fence = 0;
                 cmdbuf.encodeDenoisedScale(data->denoised->scaler(), args);
+              } else {
+                auto args = data->interpolate;
+                args.fence = 0;
+                cmdbuf.encodeFrameInterpolation(data->interpolator->interpolator(), args);
               }
               ev = ++alias_value_;
               cmdbuf.encodeSignalEvent(alias_event_, ev);
@@ -1844,7 +1849,9 @@ public:
               break;
             }
           }
-          WMT::Fence scaler_fence = data->temporal ? data->temporal->fence() : data->denoised->fence();
+          WMT::Fence scaler_fence = data->temporal   ? data->temporal->fence()
+                                    : data->denoised ? data->denoised->fence()
+                                                     : data->interpolator->fence();
           if (diag::trace_encoders)
             scope.inflight->physical[WMTMetal4Blit] += 2;
           auto begin = cmdbuf.blitCommandEncoder();
@@ -1854,12 +1861,16 @@ public:
           if (data->temporal) {
             cmdbuf.encodeTemporalScale(
                 data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
-                scaler_fence, data->props
+                data->reactive, scaler_fence, data->props
             );
-          } else {
+          } else if (data->denoised) {
             auto args = data->denoise;
             args.fence = scaler_fence.handle;
             cmdbuf.encodeDenoisedScale(data->denoised->scaler(), args);
+          } else {
+            auto args = data->interpolate;
+            args.fence = scaler_fence.handle;
+            cmdbuf.encodeFrameInterpolation(data->interpolator->interpolator(), args);
           }
           auto end = cmdbuf.blitCommandEncoder();
           end.waitForFence(scaler_fence);
@@ -1901,9 +1912,10 @@ public:
           break;
         }
         case EncoderType::Settle:
-          // an aliasing barrier once a reserved buffer exists, which orders nothing until one of its tiles was mapped:
-          // Starfield's 300 a frame (#32) cost 36 ms of command buffers on Metal 3 and 10 ms on Metal 4 with none
-          if (device_->SparseTilesMapped()) {
+          // an aliasing barrier once a reserved buffer exists, which orders nothing until one of its tiles was mapped
+          // or two buffers over the application's memory were alive: Starfield's 300 a frame (#32) cost 36 ms of
+          // command buffers on Metal 3 and 10 ms on Metal 4 with none
+          if (device_->SparseTilesMapped() || device_->ImportedAliases()) {
             scope.OrderAliases();
             cmdbuf = scope.inflight->cmdbuf;
           }
@@ -2145,6 +2157,8 @@ public:
         render_pass_info.render_target_width = data->render_target_width;
         render_pass_info.render_target_height = data->render_target_height;
         render_pass_info.visibility_buffer = data->visibility_buffer;
+        // a slot is zero until the one pass that counts in it does (VisibilitySlot)
+        render_pass_info.visibility_accumulate = true;
       }
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {
@@ -2159,7 +2173,7 @@ public:
           inflight.physical[WMTMetal4Compute]++;
         auto before = cmdbuf.computeCommandEncoder(true);
         wait(before);
-        // a hull kernel reads the pass's resources as its draws' vertex stages do
+        // a kernel before the pass reads the pass's resources as its draws do
         if (sparse_mappings) {
           inflight.sparse_mappings = sparse_mappings;
           wmtcmd_compute_setbuffer binding{};
@@ -2168,17 +2182,11 @@ public:
           binding.index = kSparseBufferArgumentIndex;
           before.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&binding));
         }
-        bool order_aliases = false;
         befores([&](auto pass) {
           if (pass->before_head.next.get())
             before.encodeCommands(&pass->before_head);
-          order_aliases |= pass->order_aliases;
         });
         end(before);
-        // the next encoder begins with it: the copy below, whose end updates the fence the pass waits for, or the pass
-        if constexpr (Metal4)
-          if (order_aliases)
-            cmdbuf.orderAliases(false);
         if (omitted_any) {
           size_t count = 0;
           befores([&](auto pass) {
@@ -2371,9 +2379,10 @@ public:
     }
     case EncoderType::Settle:
       // the encoding threads' aliasing barriers (Parallel); the queue's are the scope's (OrderAliases). none while no
-      // reserved buffer's tile was mapped (SparseTilesMapped)
+      // reserved buffer's tile was mapped (SparseTilesMapped) and no two buffers over the application's memory were
+      // alive (ImportedAliases)
       if constexpr (Metal4)
-        if (device_->SparseTilesMapped())
+        if (device_->SparseTilesMapped() || device_->ImportedAliases())
           cmdbuf.orderAliases(true);
       break;
     default:
@@ -2423,7 +2432,7 @@ public:
     // next part's, as OrderAliases carries it to the next command buffer. the last's is the queue's after them
     std::vector<bool> carried(parts + 1);
     carried[0] = order_aliases_;
-    const bool mapped = device_->SparseTilesMapped();
+    const bool mapped = device_->SparseTilesMapped() || device_->ImportedAliases();
     for (unsigned k = 0; k < parts; k++) {
       carried[k + 1] = carried[k];
       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
@@ -2791,6 +2800,7 @@ public:
       device_->first_present.compare_exchange_strong(unset, std::chrono::steady_clock::now());
     }
     auto state = presenter->synchronizeLayerProperties();
+    state.layer_props.display_sync_enabled = after > 0;
     if (Holding() &&
         Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
@@ -2961,7 +2971,7 @@ public:
         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),
         diag::trace_encoders ? &present_encoders : nullptr
     );
-    if (diag::trace_encoders) {
+    if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;
       scope.inflight->physical[WMTMetal4Blit] += present_encoders - 1;
     }
@@ -2972,6 +2982,14 @@ public:
       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
     else
       cmdbuf.presentDrawable(drawable);
+    // a swap chain makes a new scaler when its layer's size changes (FollowLayerSize): the one this frame upscales
+    // with, and its texture, last until the GPU is done with them
+    if (scaler && upscaled)
+      scope.inflight->completed = [then = std::move(scope.inflight->completed), scaler = Rc(scaler),
+                                   upscaled = WMT::Reference<WMT::Texture>(upscaled)] {
+        if (then)
+          then();
+      };
     if ((!dump_frames.empty() || !dump_trigger.empty()) && DumpFrame(backbuffer, *scope.inflight, id, number))
       scope.inflight->settles = true;
     scope.inflight->semaphore = hLantecyWaitable;

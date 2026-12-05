@@ -24,6 +24,7 @@
 #include "mullion_sampler.hpp"
 #include "airconv_public.h"
 #include "log/log.hpp"
+#include "config/config.hpp"
 #include "../d3d10/d3d10_state_object.hpp"
 #include <bit>
 
@@ -253,6 +254,42 @@ public:
          desc_.RenderTarget[0].SrcBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
          desc_.RenderTarget[0].DestBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
          desc_.RenderTarget[0].DestBlend >= D3D11_BLEND_SRC1_COLOR);
+    // each target's fields a pipeline compares, those of blending only where it blends and the logic op only where
+    // it has one: two targets blend alike exactly where their words are equal
+    for (unsigned i = 0; i < 8; i++) {
+      auto &t = desc_.RenderTarget[i];
+      uint64_t word = uint64_t(t.RenderTargetWriteMask) | uint64_t(!!t.BlendEnable) << 8 |
+                      uint64_t(!!t.LogicOpEnable) << 9;
+      if (t.BlendEnable)
+        word |= uint64_t(t.BlendOp) << 10 | uint64_t(t.BlendOpAlpha) << 16 | uint64_t(t.SrcBlend) << 22 |
+                uint64_t(t.SrcBlendAlpha) << 30 | uint64_t(t.DestBlend) << 38 | uint64_t(t.DestBlendAlpha) << 46;
+      if (t.LogicOpEnable)
+        word |= uint64_t(t.LogicOp) << 54;
+      target_words_[i] = word;
+    }
+    flags_word_ = uint64_t(!!desc_.IndependentBlendEnable) | uint64_t(!!desc_.AlphaToCoverageEnable) << 1;
+  }
+
+  uint64_t
+  PipelineHash(uint32_t num_rt) final {
+    HashState state;
+    state.add(flags_word_);
+    for (uint32_t i = 0, n = desc_.IndependentBlendEnable ? std::min(num_rt, 8u) : 1; i < n; i++)
+      state.add(target_words_[i]);
+    return state;
+  }
+
+  bool
+  PipelineEqual(IMTLD3D11BlendState *other, uint32_t num_rt) final {
+    auto that = static_cast<MTLD3D11BlendState *>(other);
+    if (that == this)
+      return true;
+    if (that->flags_word_ != flags_word_)
+      return false;
+    for (uint32_t i = 0, n = desc_.IndependentBlendEnable ? std::min(num_rt, 8u) : 1; i < n; i++)
+      if (that->target_words_[i] != target_words_[i])
+        return false;
+    return true;
   }
   ~MTLD3D11BlendState() {}
 
@@ -357,6 +394,8 @@ public:
 private:
   const D3D11_BLEND_DESC1 desc_;
   bool dual_source_blending_;
+  uint64_t target_words_[8]{};
+  uint64_t flags_word_ = 0;
   MTLD3D10BlendState d3d10_;
 };
 
@@ -451,10 +490,6 @@ public:
     // https://github.com/gpuweb/gpuweb/issues/2100#issuecomment-924536243
     cmd.depth_clip_mode = desc_.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
 
-    cmd.depth_bias = desc_.DepthBias;
-    cmd.scole_scale = desc_.SlopeScaledDepthBias;
-    cmd.depth_bias_clamp = desc_.DepthBiasClamp;
-
     cmd.winding = desc_.FrontCounterClockwise ? WMTWindingCounterClockwise: WMTWindingClockwise;
 
     if (desc_.AntialiasedLineEnable) {
@@ -466,11 +501,19 @@ public:
     // desc_.ForcedSampleCount : handled outside
   }
 
+  mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) {
+    return mullion::ToMetalDepthBias(float(desc_.DepthBias), desc_.SlopeScaledDepthBias, desc_.DepthBiasClamp, format,
+                                     biased, !desc_.DepthClipEnable);
+  }
+
   bool IsScissorEnabled() { return desc_.ScissorEnable; }
 
   uint32_t ForcedSampleCount() { return desc_.ForcedSampleCount; }
 
   bool QuadrilateralLines() { return desc_.MultisampleEnable; }
+
+  bool Wireframe() { return desc_.FillMode == D3D11_FILL_WIREFRAME; }
+  bool Biased() { return desc_.DepthBias != 0 || desc_.SlopeScaledDepthBias != 0; }
 
   bool HasReferences() const { return m_refPrivate.load() != 0; }
 
@@ -640,10 +683,11 @@ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
       pRasterizerDesc->ConservativeRaster != D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF)
     return E_INVALIDARG;
 
-  // D3D11_RASTERIZER_DESC1::ForcedSampleCount permits 0, 1, 2, 4, 8 and optionally 16 (Microsoft Learn).
+  // D3D11_RASTERIZER_DESC1::ForcedSampleCount permits 0, 1, 2, 4, 8 and optionally 16 (Microsoft Learn), each of which
+  // D3D11.3 3.5.6.1 requires: a count the GPU does not rasterize is a target-independent rasterizer's
+  // (TargetIndependent in d3d11_context_impl.cpp)
   const auto samples = pRasterizerDesc->ForcedSampleCount;
-  if (samples &&
-      (!std::has_single_bit(samples) || samples > 16 || !RasterSampleCount(device->GetMTLDevice(), samples)))
+  if (samples && (!std::has_single_bit(samples) || samples > 16))
     return E_INVALIDARG;
 
   if (!ppRasterizerState)
@@ -784,8 +828,13 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
 
   // a minimum or maximum filter reduces the texels its filter weights above zero (D3D11.3 5.9.4.5.6)
   auto reduction = D3D11_DECODE_FILTER_REDUCTION(desc.Filter);
+  // d3d11.samplerLodBias (mullion.conf, DXVK's name) is added to each sampler's own bias, within the range a bias has
+  // (D3D11_MIP_LOD_BIAS_MIN and _MAX, -16 and 15.99, which the toolchain's d3d11.h lacks); the description GetDesc
+  // gives is the application's
+  static const float lod_bias = Config::getInstance().getOption<float>("d3d11.samplerLodBias", 0.0f);
   auto sampler = Sampler::createSampler(
-      device->GetMTLDevice(), info, desc.MipLODBias, nullptr,
+      device->GetMTLDevice(), info, lod_bias ? std::clamp(desc.MipLODBias + lod_bias, -16.0f, 15.99f) : desc.MipLODBias,
+      nullptr,
       reduction == D3D11_FILTER_REDUCTION_TYPE_MINIMUM   ? SM50_SAMPLER_REDUCTION_MINIMUM
       : reduction == D3D11_FILTER_REDUCTION_TYPE_MAXIMUM ? SM50_SAMPLER_REDUCTION_MAXIMUM
                                                          : SM50_SAMPLER_REDUCTION_NONE
@@ -811,6 +860,10 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
   InitReturnPtr(ppBlendState);
 
   if (!pBlendStateDesc)
+    return E_INVALIDARG;
+  // a logic operation applies to every target alike: with one on the first target, IndependentBlendEnable must be
+  // FALSE (D3D11_BLEND_DESC1), and Windows refuses the state otherwise (Wine's test_logic_op)
+  if (pBlendStateDesc->RenderTarget[0].LogicOpEnable && pBlendStateDesc->IndependentBlendEnable)
     return E_INVALIDARG;
 
   unsigned num_blend_target = pBlendStateDesc->IndependentBlendEnable ? 8 : 1;

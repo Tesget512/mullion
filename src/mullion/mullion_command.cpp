@@ -1,4 +1,5 @@
 #include "mullion_command.hpp"
+#include "mullion_command_constants.hpp"
 #include "Metal.hpp"
 #include "mullion_context.hpp"
 #include "mullion_format.hpp"
@@ -162,6 +163,63 @@ InternalCommandLibrary::ClearPipeline(WMTPixelFormat format, uint32_t sample_cou
   return at->second;
 }
 
+WMT::RenderPipelineState
+InternalCommandLibrary::PlanesPipeline(WMTPixelFormat format, uint32_t sample_count) {
+  // beside the clear pipelines' keys, which keep bit 31 clear
+  uint64_t key = uint64_t(format) << 32 | 1ull << 31 | sample_count;
+  std::lock_guard lock(clear_mutex_);
+  auto [at, fresh] = clear_pipelines_.try_emplace(key);
+  if (!fresh)
+    return at->second;
+  WMTRenderPipelineInfo info;
+  WMT::InitializeRenderPipelineInfo(info);
+  info.raster_sample_count = sample_count;
+  info.colors[0].pixel_format = format;
+  auto vertex_function = library_.newFunction("vs_clear_rt");
+  auto fragment_function = library_.newFunction("fs_planes_to_samples");
+  info.vertex_function = vertex_function;
+  info.fragment_function = fragment_function;
+  info.rasterization_enabled = true;
+  info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+  WMT::Reference<WMT::Error> error;
+  at->second = device_.newRenderPipelineState(info, error);
+  if (!at->second)
+    ERR("Failed to create the planes pipeline of format ", format, ", ", sample_count, " samples: ",
+        error.description().getUTF8String());
+  return at->second;
+}
+
+WMT::RenderPipelineState
+InternalCommandLibrary::InPassStencilClearPipeline(
+    const std::array<WMTPixelFormat, 8> &color_formats, WMTPixelFormat depth_format, WMTPixelFormat stencil_format,
+    uint32_t sample_count
+) {
+  InPassStencilClearKey key{color_formats, depth_format, stencil_format, sample_count};
+  std::lock_guard lock(clear_mutex_);
+  auto [at, fresh] = in_pass_stencil_clear_pipelines_.try_emplace(key);
+  if (!fresh)
+    return at->second;
+  WMTRenderPipelineInfo info;
+  WMT::InitializeRenderPipelineInfo(info);
+  info.raster_sample_count = sample_count;
+  for (unsigned i = 0; i < 8; i++) {
+    info.colors[i].pixel_format = color_formats[i];
+    info.colors[i].write_mask = WMTColorWriteMaskNone;
+  }
+  info.depth_pixel_format = depth_format;
+  info.stencil_pixel_format = stencil_format;
+  auto vertex_function = library_.newFunction("vs_clear_rt");
+  info.vertex_function = vertex_function;
+  info.fragment_function = {};
+  info.rasterization_enabled = true;
+  info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+  WMT::Reference<WMT::Error> error;
+  at->second = device_.newRenderPipelineState(info, error);
+  if (!at->second)
+    ERR("Failed to create in-pass stencil clear pipeline: ", error.description().getUTF8String());
+  return at->second;
+}
+
 WMT::DepthStencilState
 InternalCommandLibrary::ClearDepthStencilState(uint32_t dsv_flag) {
   std::lock_guard lock(clear_mutex_);
@@ -178,6 +236,7 @@ InternalCommandLibrary::ClearDepthStencilState(uint32_t dsv_flag) {
       info.front_stencil.stencil_compare_function = WMTCompareFunctionAlways;
       info.front_stencil.read_mask = 0xff;
       info.front_stencil.write_mask = 0xff;
+      info.back_stencil = info.front_stencil;
     }
     state = device_.newDepthStencilState(info);
   }
@@ -454,7 +513,11 @@ DepthStencilBlitContext::copyFromTexture(
   auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
   setpso.type = WMTComputeCommandSetPSO;
   setpso.pso = to_d24s8 ? pso_copy_to_buffer_d24s8_ : pso_copy_to_buffer_d32s8_;
-  setpso.threadgroup_size = {8, 4, 1};
+  setpso.threadgroup_size = {
+      kDepthReadbackThreadgroup[0],
+      kDepthReadbackThreadgroup[1],
+      kDepthReadbackThreadgroup[2],
+  };
 
   auto &setdepth = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
   setdepth.type = WMTComputeCommandSetTexture;

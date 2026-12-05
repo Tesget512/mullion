@@ -26,7 +26,7 @@ struct reader_connection {
 
 // how many connections a reader keeps open between lookups: those of more threads than that looking up at once are
 // opened and closed around their lookups
-enum { kReaderConnections = 8 };
+enum { kReaderConnections = 8, kBusyTimeoutMs = 100 };
 
 @interface CacheReader () {
   NSString *_dbPath;
@@ -49,6 +49,7 @@ reader_open(NSString *path, NSString *sql, struct reader_connection *connection)
     sqlite3_close(connection->db);
     return false;
   }
+  sqlite3_busy_timeout(connection->db, kBusyTimeoutMs);
   if (sqlite3_prepare_v2(connection->db, sql.UTF8String, -1, &connection->stmt, NULL) != SQLITE_OK) {
     NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(connection->db));
     sqlite3_close(connection->db);
@@ -245,6 +246,7 @@ writes(void) {
       return nil;
     }
 
+    sqlite3_busy_timeout(_db, kBusyTimeoutMs);
     sqlite3_stmt *mode = NULL;
     int rc = sqlite3_prepare_v2(_db, "PRAGMA journal_mode=WAL;", -1, &mode, NULL);
     if (rc == SQLITE_OK)
@@ -294,11 +296,14 @@ writes(void) {
   [key retain];
   if (value)
     dispatch_retain(value);
+  // the queue can outlive its caller: keep the writer until the block has run
+  CacheWriter *writer = [self retain];
   dispatch_async(writes(), ^{
-    [self write:key value:value];
+    [writer write:key value:value];
     [key release];
     if (value)
       dispatch_release(value);
+    [writer release];
   });
 }
 
@@ -323,9 +328,10 @@ writes(void) {
   if (sqlite3_step(stmt) != SQLITE_DONE)
     NSLog(@"[CacheWriter] Failed to write: %s", sqlite3_errmsg(_db));
 
+  // SQLITE_STATIC borrows both blobs: reset finishes the statement before either is released
+  sqlite3_reset(stmt);
   if (flat)
     dispatch_release(flat);
-  sqlite3_reset(stmt);
   flock(_lock_fd, LOCK_UN);
 }
 

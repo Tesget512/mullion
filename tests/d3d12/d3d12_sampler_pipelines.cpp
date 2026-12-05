@@ -4,9 +4,9 @@
 // minimum filter (D3D12_FILTER, D3D11.3 5.9.4.5.6: "Texels that are weighted 0 during filtering aren't counted") after
 // the pipelines have drawn with it, each read by a draw, a tessellated draw and a dispatch. the minimum's footprint is
 // the shared edge of a 2x1 {0, 1} texture, which averages to 0.5 and reduces to 0; its mip filter is a point, which
-// Metal's own reduction never takes, so Mullion emulates it on every GPU. a tessellated draw takes Metal's tessellator
-// by the pipeline it draws with, which is the one that emulates the sampler
+// Metal's own reduction never takes, so Mullion emulates it on every GPU
 #include "d3d12_test.hpp"
+#include <algorithm>
 
 static const char hlsl[] = R"hlsl(
 Texture2D<float> t : register(t0);
@@ -42,18 +42,19 @@ main(int argc, char **argv) {
     return 1;
   }
   ComPtr<ID3D12Device> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
 
   // the pipelines first, before any sampler exists
-  D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2}};
-  D3D12_ROOT_PARAMETER params[3] = {
+  // version 1.1: the samplers are written before each table is set
+  D3D12_DESCRIPTOR_RANGE1 ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2}};
+  D3D12_ROOT_PARAMETER1 params[3] = {
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_UAV}
   };
   params[0].DescriptorTable = {1, &ranges[0]};
   params[1].DescriptorTable = {1, &ranges[1]};
-  auto rs = root_signature(
+  auto rs = root_signature1(
       device.Get(), {3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}
   );
   if (!rs) {

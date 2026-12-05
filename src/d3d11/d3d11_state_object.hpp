@@ -7,15 +7,22 @@
 #include "thread.hpp"
 #include "util_hash.hpp"
 #include "mullion_sampler.hpp"
+#include "mullion_command.hpp"
 
 DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
                      IMTLD3D11RasterizerState)
     : public ID3D11RasterizerState2 {
   virtual void SetupRasterizerState(wmtcmd_render_setrasterizerstate& cmd) = 0;
+  // the depth bias Metal is given, for a depth attachment of `format`, where `biased` primitives rasterize
+  virtual mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) = 0;
   virtual bool IsScissorEnabled() = 0;
   virtual uint32_t ForcedSampleCount() = 0;
   // lines are quadrilaterals (D3D11.3 15.14.1)
   virtual bool QuadrilateralLines() = 0;
+  // triangles are drawn as their edges' lines (15.13)
+  virtual bool Wireframe() = 0;
+  // a depth bias is added (15.10)
+  virtual bool Biased() = 0;
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 };
@@ -35,6 +42,10 @@ DEFINE_COM_INTERFACE("279a1d66-2fc1-460c-a0a7-a7a5f2b7a48f",
   // the targets the pixel shader blends itself, whose blending this leaves off (ShaderBlend)
   virtual std::array<SM50_SHADER_BLEND, 8>
   SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *blend_info, uint32_t num_rt, uint32_t valid_rt) = 0;
+  // what a pipeline of `num_rt` targets takes of the state, as words made when the state is: equal for two states a
+  // pipeline blends alike (equal_to<MTL_GRAPHICS_PIPELINE_DESC>), without copying either's description
+  virtual uint64_t PipelineHash(uint32_t num_rt) = 0;
+  virtual bool PipelineEqual(IMTLD3D11BlendState *other, uint32_t num_rt) = 0;
 };
 
 namespace std {

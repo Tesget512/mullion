@@ -170,7 +170,7 @@ main(int argc, char **argv) {
   for (UINT i = 0; i < input.size(); i++)
     input[i] = {edges[i % std::size(edges)], edges[(i / std::size(edges) + i + 1) % std::size(edges)]};
   ComPtr<ID3D12Device> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
   D3D12_FEATURE_DATA_D3D12_OPTIONS9 options9{};
   D3D12_FEATURE_DATA_D3D12_OPTIONS11 options11{};
@@ -345,11 +345,11 @@ main(int argc, char **argv) {
           );
           D3D12_COMPUTE_PIPELINE_STATE_DESC desc{rs.Get(), bytecode(shaders[sign][dynamic][kind])};
           ComPtr<ID3D12PipelineState> pso;
-          CHECK(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
           step(
               "%s %s atomics, binding=%u, indirect=%d", sign ? "signed" : "unsigned", names[kind], binding,
               indirect_path
           );
+          CHECK(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
           CHECK(forget(readback.Get()));
           CHECK(allocator->Reset());
           CHECK(list->Reset(allocator.Get(), pso.Get()));

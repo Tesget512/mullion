@@ -133,10 +133,33 @@ struct ShaderVariantPixel {
   bool single_raster_sample = false;
   bool paired_samples = false;
   uint32_t clip_distances = 0;
+  // a target-independent rasterizer's samples, and whether it rasterizes hulls (SM50_SHADER_PSO_PIXEL_SHADER_DATA)
+  uint32_t forced_samples = 0;
+  bool forced_hull = false;
+  bool unorm24_depth = false;
+  // its lines are SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines, its triangles' depth bias its depth_bias
+  bool diamond_lines = false;
+  bool depth_bias = false;
   std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
   std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
   bool no_minmax_filter = false;
   ShaderVaryingLayout varying_layout{};
+  bool operator==(const this_type &rhs) const = default;
+};
+
+// what stream output adds to a geometry pipeline's two stages: its layout (null for none) and whether this is the
+// pass that only counts. and what a pipeline without a geometry shader needs: the input primitive
+// (D3D10_SB_PRIMITIVE), and whether its mesh stage passes the primitives on to the rasterizer, lines as quadrilaterals
+// or by the diamond rule, and triangles with the depth bias (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
+struct ShaderVariantStreamOutput {
+  using this_type = ShaderVariantStreamOutput;
+  IMTLD3D11StreamOutputLayout *layout;
+  bool counting;
+  uint32_t input_primitive;
+  bool pass_through;
+  bool quad_lines;
+  bool diamond_lines;
+  bool depth_bias;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -151,6 +174,8 @@ struct ShaderVariantTessellationVertexHull {
   // threadgroups a mesh grid may have (0 when the device tells none)
   ManagedShader geometry_shader_handle;
   uint32_t max_mesh_threadgroups;
+  // stream output's layout and pass, which the geometry shader or its place has (dxbc::tessellation_geometry)
+  ShaderVariantStreamOutput stream_output;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -163,19 +188,7 @@ struct ShaderVariantTessellationDomain {
   ManagedShader geometry_shader_handle;
   uint32_t max_mesh_threadgroups;
   bool clip_distance_varyings;
-  bool operator==(const this_type &rhs) const = default;
-};
-
-// what stream output adds to a geometry pipeline's two stages: its layout (null for none) and whether this is the
-// pass that only counts. and what a pipeline without a geometry shader needs: the input primitive
-// (D3D10_SB_PRIMITIVE), and whether its mesh stage passes the primitives on to the rasterizer, lines as quadrilaterals
-struct ShaderVariantStreamOutput {
-  using this_type = ShaderVariantStreamOutput;
-  IMTLD3D11StreamOutputLayout *layout;
-  bool counting;
-  uint32_t input_primitive;
-  bool pass_through;
-  bool quad_lines;
+  ShaderVariantStreamOutput stream_output;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -189,6 +202,19 @@ struct ShaderVariantGeometryVertex {
   bool operator==(const this_type &rhs) const = default;
 };
 
+// what a target-independent rasterizer's mesh stage takes of the pixel shader (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's
+// conservative members): it passes the vertex shader's primitives on conservatively, as hulls or not, and blends the
+// shader's inputs as it interpolates them
+struct ShaderVariantConservative {
+  using this_type = ShaderVariantConservative;
+  bool on = false;
+  bool hull = false;
+  bool barycentrics = false;
+  uint32_t flat_inputs = 0;
+  uint32_t noperspective_inputs = 0;
+  bool operator==(const this_type &rhs) const = default;
+};
+
 // a variant of the geometry shader, or of the vertex shader itself for stream output alone
 struct ShaderVariantGeometry {
   using this_type = ShaderVariantGeometry;
@@ -197,6 +223,7 @@ struct ShaderVariantGeometry {
   ShaderVariantStreamOutput stream_output;
   bool pipeline_statistics;
   bool clip_distance_varyings;
+  ShaderVariantConservative conservative{};
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -241,6 +268,8 @@ public:
   CompiledShader *
   get_pixel_shader(ShaderVariantPixel variant, std::span<const WMTPixelFormat> formats, IMTLD3D11BlendState *blend,
                    bool minmax_filtering) {
+    // UNORM correction is emitted only for declared pixel-shader outputs.
+    variant.unorm_output_reg_mask &= reflection().PixelShader.ValidRenderTargets;
     variant.no_minmax_filter = !minmax_filtering;
     variant.pixel_formats = PixelShaderOutputFormats(reflection().PixelShader, formats, variant.dual_source_blending);
     WMTRenderPipelineBlendInfo targets{};

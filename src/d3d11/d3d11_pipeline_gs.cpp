@@ -52,30 +52,69 @@ public:
         WMTPrimitiveTopologyClassTriangle == (int)microsoft::D3D10_SB_PRIMITIVE_TRIANGLE
     );
     auto owner = pDesc->GeometryShader ? pDesc->GeometryShader : pDesc->VertexShader;
+    // a target-independent rasterizer passes on hulls, a thread of a mesh threadgroup each of their points, but for a
+    // pixel shader that reads its inputs at each vertex, which needs a triangle's three corners: one grown triangle
+    // then. a point is always its square's hull
+    ShaderVariantConservative conservative{};
+    if (pDesc->ForcedSamples) {
+      auto &ps = pDesc->PixelShader->reflection().PixelShader;
+      conservative = {
+          true, pDesc->InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues, bool(ps.Barycentrics),
+          ps.FlatInputs, ps.NoPerspectiveInputs
+      };
+    }
     GeometryInstances = pDesc->GeometryShader ? pDesc->GeometryShader->reflection().GeometryShader.InstanceCount : 1;
     MeshInstances = pDesc->GeometryShader ? GeometryInstances : pDesc->PassThrough;
+    // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
+    MeshInvocations = pDesc->GeometryShader ? SM50GeometryMeshInvocations(
+                                                  pDesc->GeometryShader->reflection().GeometryShader.MeshInvocations,
+                                                  pDesc->DiamondLines || pDesc->DepthBias, pDesc->SOLayout != nullptr
+                                              )
+                      : conservative.hull ? SM50_CONSERVATIVE_HULL_POINTS
+                                          : 1;
     RasterizationEnabled = RasterizationEnabled && (pDesc->GeometryShader || pDesc->PassThrough);
     for (bool counting : {false, true}) {
       if (counting && !pDesc->SOLayout)
         break;
       // the counting pass draws nothing
       ShaderVariantStreamOutput so{
-          pDesc->SOLayout, counting, pDesc->InputPrimitive, pDesc->PassThrough && !counting, pDesc->QuadLines && !counting
+          pDesc->SOLayout,
+          counting,
+          pDesc->InputPrimitive,
+          pDesc->PassThrough && !counting,
+          pDesc->QuadLines && !counting,
+          pDesc->DiamondLines && !counting,
+          pDesc->DepthBias && !counting
       };
       VertexShader[counting] = pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
           pDesc->InputLayout, pDesc->GeometryShader, pDesc->IndexBufferFormat, pDesc->GSStripTopology, so});
       GeometryShader[counting] =
           owner->get_shader(ShaderVariantGeometry{
-          pDesc->VertexShader, pDesc->GSStripTopology, so, pDesc->PipelineStatistics, pDesc->ClipDistances != 0});
+          pDesc->VertexShader, pDesc->GSStripTopology, so, pDesc->PipelineStatistics, pDesc->ClipDistances != 0,
+          counting ? ShaderVariantConservative{} : conservative});
     }
 
     if (pDesc->PixelShader) {
-      PixelShader = pDesc->PixelShader->get_pixel_shader(ShaderVariantPixel{
-          pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
-          depth_stencil_format == WMTPixelFormatInvalid,
-          unorm_output_reg_mask, pDesc->PipelineStatistics, pDesc->BlendState->IsAlphaToCoverage(),
-          pDesc->CenteredSamples, pDesc->SingleRasterSample, pDesc->PairedSamples, pDesc->ClipDistances},
-          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering);
+      PixelShader = pDesc->PixelShader->get_pixel_shader(
+          ShaderVariantPixel{
+              .sample_mask = pDesc->SampleMask,
+              .dual_source_blending = pDesc->BlendState->IsDualSourceBlending(),
+              .disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid,
+              .unorm_output_reg_mask = unorm_output_reg_mask,
+              .pipeline_statistics = pDesc->PipelineStatistics,
+              .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
+              .centered_samples = pDesc->CenteredSamples,
+              .single_raster_sample = pDesc->SingleRasterSample,
+              .paired_samples = pDesc->PairedSamples,
+              .clip_distances = pDesc->ClipDistances,
+              .forced_samples = pDesc->ForcedSamples,
+              .forced_hull = conservative.hull,
+              .unorm24_depth = pDesc->DepthUnorm24,
+              .diamond_lines = pDesc->DiamondLines,
+              .depth_bias = pDesc->DepthBias
+          },
+          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering
+      );
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {
       PixelShader = nullptr;
@@ -92,7 +131,7 @@ public:
       return pipeline->GetPipeline(pPipeline);
     }
     ready_.wait(false, std::memory_order_acquire);
-    *pPipeline = {state_mesh_[0], state_mesh_[1], GeometryInstances, MeshInstances};
+    *pPipeline = {state_mesh_[0], state_mesh_[1], GeometryInstances, MeshInstances, MeshInvocations};
   }
 
   ThreadpoolWork *RunThreadpoolWork() {
@@ -131,7 +170,7 @@ public:
 
     info.object_function = vs[0].Function;
     info.mesh_function = gs[0].Function;
-    info.payload_memory_length = SM50_GEOMETRY_PAYLOAD_SIZE;
+    info.payload_memory_length = SM50GeometryPayloadSize(description->VertexShader->reflection().NumOutputElement);
 
     info.immutable_object_buffers = (1 << 16)  | (1 << 21) | (1 << 29) | (1 << 30);
     info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
@@ -204,6 +243,7 @@ private:
   UINT SampleCount;
   uint32_t GeometryInstances;
   uint32_t MeshInstances;
+  uint32_t MeshInvocations;
 
   CompiledShader *VertexShader[2] = {};
   CompiledShader *PixelShader;

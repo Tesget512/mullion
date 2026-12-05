@@ -15,7 +15,7 @@
 
 int main(int, char **) {
   ComPtr<ID3D12Device4> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
   CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
   auto custom = [](D3D12_CPU_PAGE_PROPERTY page) {
@@ -231,9 +231,14 @@ int main(int, char **) {
     ComPtr<ID3D12Resource> committed;
     HRESULT hr = device->CreateCommittedResource(&device_local, D3D12_HEAP_FLAG_NONE, &small, state(device_local),
                                                  nullptr, IID_PPV_ARGS(&committed));
+    // a refusal is "Alignment = 64 KB and SizeInBytes = 0xFFFFFFFFFFFFFFFF" on Windows (Adam Sawicki, "Secrets of
+    // Direct3D 12: Resource Alignment"), which applications read as "ask again for the default": "if (info.Alignment
+    // != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)" (Microsoft's D3D12SmallResources sample)
     if (!c.eligible) {
-      expect(info.SizeInBytes == std::numeric_limits<UINT64>::max() && hr == E_INVALIDARG,
-             "an ineligible 4KB alignment gives %llu bytes and %08lx", info.SizeInBytes, hr);
+      expect(info.SizeInBytes == std::numeric_limits<UINT64>::max() &&
+                 info.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT && hr == E_INVALIDARG,
+             "an ineligible 4KB alignment gives %llu bytes at alignment %llu, and %08lx", info.SizeInBytes,
+             info.Alignment, hr);
       continue;
     }
     if (!expect(info.SizeInBytes != std::numeric_limits<UINT64>::max() &&

@@ -133,15 +133,17 @@ struct IndirectRenderCommandData {
   uint64_t zeros;
   uint32_t zero_count;
   uint64_t pixel_statistics;
-  // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE
-  uint64_t depth_ranges, raster_scale;
+  // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE, and a view instanced draw's
+  // SM50_BINDING_INDEX_VIEW_INSTANCE, zero without views
+  uint64_t depth_ranges, raster_scale, view_instance;
   uint64_t statistics;
   // with stream output, each command's SM50_STREAM_OUTPUT_TARGETS, whose grid the resolver fills in, zero otherwise;
-  // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid;
-  // and a word for each command, the scratch it needed when it had not that much
+  // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid,
+  // after a tessellator those of each of its workloads (SM50StreamOutputTessellationScratch), zero otherwise; and a
+  // word for each command, the scratch it needed when it had not that much
   uint64_t so_targets;
   uint64_t so_scratch_size;
-  uint32_t so_invocations;
+  uint32_t so_invocations, so_workloads;
   uint64_t so_lacked;
   uint32_t statistics_first, statistics_step, statistics_cut, statistics_cuts;
   WMTIndirectCommandBufferExecutionRange execution_range;
@@ -156,8 +158,8 @@ struct IndirectRenderCommandData {
 // mullion_render_command_data, d3d12_command_signature.cpp), which Metal lays out as its compiler does
 static_assert(offsetof(IndirectComputeCommandData, rootsig_base) == 104 && sizeof(IndirectComputeCommandData) == 112);
 static_assert(
-    offsetof(IndirectRenderCommandData, rootsig_base) == 280 &&
-    offsetof(IndirectRenderCommandData, vertex_base) == 288 && sizeof(IndirectRenderCommandData) == 296
+    offsetof(IndirectRenderCommandData, rootsig_base) == 288 &&
+    offsetof(IndirectRenderCommandData, vertex_base) == 296 && sizeof(IndirectRenderCommandData) == 304
 );
 
 constexpr unsigned kIndexedCommands = 4;
@@ -254,6 +256,8 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
 
   EncoderData *encoder_last;
   EncoderData *encoder_current;
+  // the open render pass that a Settle follows once it ends (SettleAround)
+  EncoderData *settle_after_ = nullptr;
   size_t encoder_count_;
 public:
   // the recording list's open events, which the passes it begins carry
@@ -302,6 +306,9 @@ public:
   bool
   CopyD24(bool to_float, WMT::Buffer src, uint64_t src_offset, UINT src_pitch, WMT::Buffer dst,
           uint64_t dst_offset, UINT dst_pitch, WMTSize size);
+  // a writable multisample texture's `count` slices from `first`: its planes drawn into its samples (`to_samples`), or
+  // its samples read into its planes (MTLD3D12Texture::MakePlanes)
+  void SyncPlanes(const Rc<Texture> &texture, UINT first, UINT count, bool to_samples);
 
   template <typename T>
   void
@@ -353,10 +360,15 @@ public:
 
   // ends what the lists recorded, and gives the runs no list recorded into for `Idle` Resets back to the device
   void ReleaseRuns(uint64_t Idle);
-  // a render pass's compute tessellation, once its draws are all recorded: counted, summed and made before the pass
-  void FinishTessellation(RenderEncoderData *Render);
-  // what the passes' arenas needed, read once the GPU is done with them, which sizes the next ones
-  std::vector<const TessellationPass *> tessellation_passes_;
+  // the next counter of the current render pass for a draw's statistics, from a block the pass zeroes before it runs
+  struct StatisticsSlot {
+    obj_handle_t buffer;
+    uint64_t offset, address;
+    bool first_in_block;
+  };
+  StatisticsSlot NextStatisticsSlot();
+  // zeroes the pass's statistics counters, one kernel for each block, before the pass
+  void FinishStatistics(RenderEncoderData *Render);
   void Discard(EncoderData *Root);
   // what the lists recorded and what their passes use, taken out of the allocator for the queues to keep while
   // lists they were given are still to complete (Reset)
@@ -381,13 +393,25 @@ public:
   InvalidateCurrentPass() {
     if (!encoder_current)
       return;
-    if (encoder_current->type == EncoderType::Render && static_cast<RenderEncoderData *>(encoder_current)->tessellation)
-      FinishTessellation(static_cast<RenderEncoderData *>(encoder_current));
+    if (encoder_current->type == EncoderType::Render && static_cast<RenderEncoderData *>(encoder_current)->statistics)
+      FinishStatistics(static_cast<RenderEncoderData *>(encoder_current));
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
-
-    encoder_current = nullptr;
     encoder_count_++;
+    if (std::exchange(settle_after_, nullptr) == encoder_current)
+      Link(EncoderType::Settle);
+    encoder_current = nullptr;
+  }
+
+  // the open render pass keeps going past an aliasing barrier while a reserved buffer exists: what the queue encodes
+  // for one (EncoderType::Settle) goes before the pass, ordering the work before it before all of its draws, and after
+  // it, ordering what it stores before the work after it
+  void
+  SettleAround() {
+    if (settle_after_ == encoder_current)
+      return;
+    Link(EncoderType::Settle);
+    settle_after_ = encoder_current;
   }
 
   HRESULT
@@ -398,6 +422,7 @@ public:
     // a list's start orders nothing: the lists of one ExecuteCommandLists may overlap, each call's work follows all of
     // the call before (MTLD3D12CommandQueue's Commit), and a list ends with what orders the next where it must (Close)
     encoder_last->overlap = PassOverlap::Independent;
+    settle_after_ = nullptr;
     so_scratch_size_ = 0;
     event = nullptr;
     return S_OK;
@@ -419,9 +444,9 @@ public:
   // has none: one the allocator kept, else a new one of the arena's. an arena without room ends the list (EndRecord,
   // and Close cuts what it recorded off): what it records from then on goes to memory of the allocator's own, which
   // no list holds, each allocation its own until Reset: a pass's commands are linked into the pass as they come, so
-  // one in the pass's memory would overwrite it. `Spill` false: none, where the caller has another way
+  // one in the pass's memory would overwrite it
   std::optional<size_t>
-  Allocate(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment, bool Spill = true) {
+  Allocate(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment) {
     auto aligned = cursor.offset + align_forward_adjustment((void *)cursor.offset, Alignment);
     if (unlikely(Length > cursor.end - std::min(aligned, cursor.end))) {
       auto kept = std::find_if(cursor.runs.begin() + cursor.taken, cursor.runs.end(), [&](auto &unused) {
@@ -444,8 +469,6 @@ public:
             TakeLastArgumentsBuffer();
         }
         if (!run) {
-          if (!Spill)
-            return std::nullopt;
           if (!std::exchange(exhausted_, true))
             ERR("CommandAllocator: the recording arena has no room for ", Length, " bytes more; the list is cut off");
           spill_.emplace_back(Length + Alignment);
@@ -471,6 +494,18 @@ public:
 
   // what logs call a pass: one count for every kind, as a profile's target names its pass by it
   static inline std::atomic<uint64_t> passes_;
+
+  // a pass of no commands of `type` after the last, before the open pass
+  void
+  Link(EncoderType type) {
+    auto p = new (AllocateCPUHeap(sizeof(EncoderData), alignof(EncoderData))) EncoderData();
+    p->type = type;
+    p->id = ++passes_;
+    p->event_path = event;
+    encoder_last->next = p;
+    encoder_last = p;
+    encoder_count_++;
+  }
 
   template <typename T>
   T *
@@ -583,9 +618,9 @@ public:
   const GPUListRecords *GPURecordsFor(EncoderData *Root);
 
   std::tuple<void *, size_t>
-  AllocateGPUHeap(size_t Length, size_t Alignment, bool Spill = true) {
+  AllocateGPUHeap(size_t Length, size_t Alignment) {
     Alignment = std::max(Alignment, device_->min_gpu_buffer_alignment);
-    auto at = Length ? Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment, Spill) : std::nullopt;
+    auto at = Length ? Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment) : std::nullopt;
     return {at ? ptr_add(gpu_heap_, *at) : nullptr, at.value_or(0)};
   }
 
@@ -637,6 +672,9 @@ public:
         info.length = kVisibilityWindow;
         info.options = WMTResourceHazardTrackingModeUntracked;
         visibility_.push_back({device_->GetMTLDevice().newBuffer(info), info.gpu_address, info.memory.get()});
+        // the passes add to the slots (visibility_accumulate)
+        if (visibility_.back().counts)
+          memset(visibility_.back().counts, 0, kVisibilityWindow);
       }
       exhausted_ |= !visibility_.back();
       visibility_address_ = visibility_.back().address;

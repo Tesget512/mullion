@@ -213,6 +213,11 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.single_raster_sample);
   h.update(variant.paired_samples);
   h.update(variant.clip_distances);
+  h.update(variant.forced_samples);
+  h.update(variant.forced_hull);
+  h.update(variant.unorm24_depth);
+  h.update(variant.diamond_lines);
+  h.update(variant.depth_bias);
   h.update(variant.blend);
   h.update(variant.no_minmax_filter);
   hash_varying_layout(h, variant.varying_layout);
@@ -244,11 +249,15 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     std::copy(variant.blend.begin(), variant.blend.end(), data.blend);
     data.depth_bounds = false;
     data.late_tests = false;
-    data.conservative = false;
-    data.conservative_hull = false;
+    data.conservative = variant.forced_samples != 0;
+    data.conservative_hull = variant.forced_hull;
+    data.forced_samples = variant.forced_samples;
     data.coarse_shading = false;
     data.shading_rate_varying = 0;
     data.quad_lines = false;
+    data.unorm24_depth = variant.unorm24_depth;
+    data.diamond_lines = variant.diamond_lines;
+    data.depth_bias = variant.depth_bias;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -294,6 +303,33 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
       pDevice, shader, std::move(proc), func_name, variant_digest);
 };
 
+// stream output's compilation argument, in front of `next`
+static void *
+stream_output_argument(const ShaderVariantStreamOutput &variant, SM50_SHADER_STREAM_OUTPUT_DATA &data, void *next) {
+  if (!variant.layout)
+    return next;
+  data = {};
+  data.type = SM50_SHADER_STREAM_OUTPUT;
+  data.next = next;
+  data.num_elements = variant.layout->GetStreamOutputElements(&data.elements, data.strides);
+  data.rasterized_stream = variant.layout->RasterizedStream();
+  data.counting = variant.counting;
+  return &data;
+}
+
+static void
+hash_stream_output(Sha1HashState &h, const ShaderVariantStreamOutput &variant) {
+  h.update(variant.input_primitive);
+  h.update(variant.pass_through);
+  h.update(variant.quad_lines);
+  h.update(variant.diamond_lines);
+  h.update(variant.depth_bias);
+  if (!variant.layout)
+    return;
+  h.update(variant.layout->Digest());
+  h.update(variant.counting);
+}
+
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
@@ -309,11 +345,13 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.max_mesh_threadgroups);
   if (variant.geometry_shader_handle)
     h.update(variant.geometry_shader_handle->sha1());
+  hash_stream_output(h, variant.stream_output);
   auto variant_digest = h.final();
   std::string func_name = "vshs_" + shader->sha1().string().substr(0, 8) + "_" +  variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_IA_INPUT_LAYOUT_DATA ia_layout;
     SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess{};
+    SM50_SHADER_STREAM_OUTPUT_DATA stream_output;
     ia_layout.index_buffer_format = variant.index_buffer_format;
     if (variant.input_layout_handle) {
       ia_layout.slot_mask = variant.input_layout_handle->input_slot_mask();
@@ -327,7 +365,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
     ia_layout.next = &pso_tess;
     pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
-    pso_tess.next = common;
+    pso_tess.next = stream_output_argument(variant.stream_output, stream_output, common);
     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
     pso_tess.mesh_vertex_size = variant.mesh_vertex_size;
     pso_tess.max_mesh_threadgroups = variant.max_mesh_threadgroups;
@@ -367,18 +405,20 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.clip_distance_varyings);
   if (variant.geometry_shader_handle)
     h.update(variant.geometry_shader_handle->sha1());
+  hash_stream_output(h, variant.stream_output);
   auto variant_digest = h.final();
   std::string func_name = "ds_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     // of this the domain stage takes only whether it rasterizes, and where its clip distances go
     SM50_SHADER_GS_PASS_THROUGH_DATA gs_passthrough{};
     SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess{};
+    SM50_SHADER_STREAM_OUTPUT_DATA stream_output;
     gs_passthrough.type = SM50_SHADER_GS_PASS_THROUGH;
     gs_passthrough.RasterizationDisabled = variant.rasterization_disabled;
     gs_passthrough.ClipDistanceVaryings = variant.clip_distance_varyings;
     gs_passthrough.next = &pso_tess;
     pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
-    pso_tess.next = common;
+    pso_tess.next = stream_output_argument(variant.stream_output, stream_output, common);
     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
     pso_tess.mesh_vertex_size = variant.mesh_vertex_size;
     pso_tess.max_mesh_threadgroups = variant.max_mesh_threadgroups;
@@ -402,31 +442,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   };
   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
       pDevice, shader, std::move(proc), func_name, variant_digest);
-}
-
-// stream output's compilation argument, in front of `next`
-static void *
-stream_output_argument(const ShaderVariantStreamOutput &variant, SM50_SHADER_STREAM_OUTPUT_DATA &data, void *next) {
-  if (!variant.layout)
-    return next;
-  data = {};
-  data.type = SM50_SHADER_STREAM_OUTPUT;
-  data.next = next;
-  data.num_elements = variant.layout->GetStreamOutputElements(&data.elements, data.strides);
-  data.rasterized_stream = variant.layout->RasterizedStream();
-  data.counting = variant.counting;
-  return &data;
-}
-
-static void
-hash_stream_output(Sha1HashState &h, const ShaderVariantStreamOutput &variant) {
-  h.update(variant.input_primitive);
-  h.update(variant.pass_through);
-  h.update(variant.quad_lines);
-  if (!variant.layout)
-    return;
-  h.update(variant.layout->Digest());
-  h.update(variant.counting);
 }
 
 template <>
@@ -467,6 +482,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.strip_topology = variant.strip_topology;
     geometry.input_primitive = variant.stream_output.input_primitive;
     geometry.pass_through = variant.stream_output.pass_through;
+    // which run one geometry shader invocation a mesh threadgroup, as many as the object stage starts
+    geometry.diamond_lines = variant.stream_output.diamond_lines;
+    geometry.depth_bias = variant.stream_output.depth_bias;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -499,6 +517,11 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   hash_stream_output(h, variant.stream_output);
   h.update(variant.pipeline_statistics);
   h.update(variant.clip_distance_varyings);
+  h.update(variant.conservative.on);
+  h.update(variant.conservative.hull);
+  h.update(variant.conservative.barycentrics);
+  h.update(variant.conservative.flat_inputs);
+  h.update(variant.conservative.noperspective_inputs);
   auto variant_digest = h.final();
   std::string func_name = "gs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
@@ -510,8 +533,17 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.input_primitive = variant.stream_output.input_primitive;
     geometry.pass_through = variant.stream_output.pass_through;
     geometry.quad_lines = variant.stream_output.quad_lines;
+    geometry.diamond_lines = variant.stream_output.diamond_lines;
+    geometry.depth_bias = variant.stream_output.depth_bias;
     geometry.pipeline_statistics = variant.pipeline_statistics;
     geometry.clip_distance_varyings = variant.clip_distance_varyings;
+    // a target-independent rasterizer's hulls carry the polygon the pixel shader tests its samples against
+    geometry.conservative = variant.conservative.on;
+    geometry.conservative_hull = variant.conservative.hull;
+    geometry.conservative_inner = variant.conservative.on;
+    geometry.barycentrics = variant.conservative.barycentrics;
+    geometry.flat_inputs = variant.conservative.flat_inputs;
+    geometry.noperspective_inputs = variant.conservative.noperspective_inputs;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;

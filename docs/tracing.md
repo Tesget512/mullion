@@ -12,7 +12,7 @@ MULLION_TRACE_GPU=1 MULLION_TRACE_RESOURCE=1 wine game.exe
 |---|---|---|---|
 | `MULLION_TRACE_GPU` | device removal, GPU hangs, GPU errors | every command buffer that fails, on every queue (Metal reports the first of a GPU fault, and those after it as innocent victims), device removal, and a command buffer that has not completed after 2 s (`MULLION_TRACE_GPU_HANG_MS`) | each failed command buffer's passes and what became of each, and the most its indirect commands asked for (`MULLION_D3D12_GPU_ERRORS`; the GPU records them as it runs); every command buffer's commit and completion |
 | `MULLION_TRACE_SYNC` | hangs and deadlocks | a queue `Wait` that holds the queue's work back | every `Signal`, `Wait`, `ExecuteCommandLists` and fence completion |
-| `MULLION_TRACE_RESOURCE` | resources made wrong, tiled resources | reserved resources, failed resource creation, `UpdateTileMappings` and `CopyTileMappings` with their regions and ranges, and what each queue has on the GPU when a tile mapping is made | every committed and placed resource; every range of a tile mapping |
+| `MULLION_TRACE_RESOURCE` | resources made wrong, tiled resources | reserved resources, failed resource creation, `UpdateTileMappings` and `CopyTileMappings` with their regions and ranges, and what each queue has on the GPU when a tile mapping is made | every committed and placed resource; every range of a tile mapping; every D3D12 texture copy, texture SRV (with the Metal format it gets) and `GetResourceTiling` |
 | `MULLION_TRACE_MEMORY` | out of memory, paging | heaps, and every 5 s the process's memory footprint and the system's swap and paging | every `QueryVideoMemoryInfo` |
 | `MULLION_TRACE_SHADER` | stutter, shaders that fail | pipelines that take 20 ms or more to make, or are made after the first present, and each distinct sampler that makes shaders take a slower path (a custom border color, a minimum or maximum filter, or an anisotropic filter with a bias) | every pipeline and its time; the shaders, written to `shaders/` |
 | `MULLION_TRACE_PRESENT` | frame pacing | a present 50 ms or more after the one before | every present |
@@ -29,6 +29,12 @@ output often goes nowhere.
 path). Each line starts with the milliseconds since the log was opened, then the category and the Windows thread.
 Each launch keeps the previous launch's log as `mullion.prev.log`. Lines reach the disk within a second; a GPU line, a
 warning or an error at once, so a process that hangs or is ended right after still has them.
+
+`router.log` in the same folder is the router's own record: one line a Direct3D generation the process asked for,
+what answered it and which input decided -- this build's rule, the configuration, or the environment (see
+[the router's section](../mullion.conf) in `mullion.conf`). `MULLION_TRACE_API=1` writes it, and
+`MULLION_ROUTER_RECORD=1` writes it on its own. `tools/mullion-diag router <folder>` prints it back with the refusals
+counted.
 
 The flight recorder (`<executable>.flight` in the same `~/Library/Logs/Mullion`) is separate and always on: it keeps a
 process's last events in memory and writes them on a crash, a removed device or a stuck command buffer.

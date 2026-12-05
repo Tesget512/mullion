@@ -12,7 +12,7 @@ main(int argc, char **argv) {
     return 77;
   }
   ComPtr<ID3D12Device> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_ROOT_PARAMETER parameters[2] = {{D3D12_ROOT_PARAMETER_TYPE_CBV}, {D3D12_ROOT_PARAMETER_TYPE_UAV}};
   parameters[1].Descriptor.ShaderRegister = 1;
   auto rs = root_signature(device.Get(), {2, parameters});
@@ -282,8 +282,7 @@ main(int argc, char **argv) {
                            ? 1
                            : 1 + (1u << 21) / (count * expected_points(domain, partitioning, patch).size());
           std::fill_n(factors, count, patch);
-          // every other one of each winding through ExecuteIndirect, which takes no tessellator of Metal's, and the
-          // long one directly
+          // every other one of each winding through ExecuteIndirect, and the long one directly
           bool indirect = i != std::size(alone) && (i + clockwise) % 2;
           CHECK(draw(pso.Get(), count, nullptr, indirect, times, times > 1));
           char *read_pixels;

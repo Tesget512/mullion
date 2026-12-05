@@ -9,7 +9,8 @@
 // a rate with its high and low bits set distinguishes full UINT storage from truncation to 31 bits.
 // IAGetVertexBuffers: "Any returned interfaces will have their reference count incremented by one."
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-iagetvertexbuffers
-// getters expose the selected bindings; ClearState restores NULL buffers/layout and undefined topology (21.1.1).
+// getters expose the selected bindings, an index buffer bound again at another offset included; ClearState restores
+// NULL buffers/layout and undefined topology (21.1.1).
 #include "d3d11_test.hpp"
 #include "../assembly.hpp"
 #include <d3d10_1.h>
@@ -67,7 +68,7 @@ main() {
     ComPtr<ID3D11GeometryShader> stream;
     CHECK(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs));
     CHECK(device->CreateGeometryShaderWithStreamOutput(code->GetBufferPointer(), code->GetBufferSize(), entries,
-        std::size(entries), &record_stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &stream));
+        std::size(entries), &record_stride, 1, api == 11 ? D3D11_SO_NO_RASTERIZED_STREAM : 0, nullptr, &stream));
     ComPtr<ID3D10VertexShader> vs10;
     ComPtr<ID3D10GeometryShader> stream10;
     if (device10) {
@@ -180,6 +181,16 @@ main() {
             context->IAGetVertexBuffers(slot, 1, nullptr, nullptr, &offset);
             context->IAGetVertexBuffers(slot, 0, nullptr, nullptr, nullptr);
           }
+          if (!device10 && selected) {
+            // a set gives the same state whether the slot has its buffer already or not: null arrays bind 0 to both
+            ID3D11Buffer *same = bound[slot];
+            const UINT nonzero = 16;
+            context->IASetVertexBuffers(slot, 1, &same, &nonzero, &nonzero);
+            context->IASetVertexBuffers(slot, 1, &same, nullptr, nullptr);
+            context->IAGetVertexBuffers(slot, 1, nullptr, &stride, &offset);
+            expect(!stride && !offset, "slot %u set again with null arrays kept stride/offset %u/%u", slot, stride, offset);
+            context->IASetVertexBuffers(slot, 1, &same, &strides[slot], &offsets[slot]);
+          }
         }
         for (UINT call = 0; call < calls; call++) {
           const bool indexed = call % 2;
@@ -209,10 +220,14 @@ main() {
               if (device10)
                 CHECK(ib.As(&ib10));
               const UINT index_start = indexed ? 1 : first, index_offset = 2 * index_size;
-              if (device10)
+              // bound at offset 0 first, then again at its offset: the second binding differs in the offset alone
+              if (device10) {
+                device10->IASetIndexBuffer(ib10.Get(), format, 0);
                 device10->IASetIndexBuffer(ib10.Get(), format, index_offset);
-              else
+              } else {
+                context->IASetIndexBuffer(ib.Get(), format, 0);
                 context->IASetIndexBuffer(ib.Get(), format, index_offset);
+              }
               ComPtr<ID3D11Buffer> returned_ib;
               ComPtr<ID3D10Buffer> returned_ib10;
               DXGI_FORMAT returned_format = DXGI_FORMAT_UNKNOWN;

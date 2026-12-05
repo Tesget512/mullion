@@ -19,6 +19,8 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   UINT NumColorAttachments;
   WMTPixelFormat ColorAttachmentFormats[8];
   WMTPixelFormat DepthStencilFormat;
+  // the pixel shader writes depth to D24_UNORM_S8_UINT, which Metal keeps as 32-bit float: it rounds it to 24 bits
+  bool DepthUnorm24;
   WMTPrimitiveTopologyClass TopologyClass;
   bool RasterizationEnabled;
   uint8_t SampleCount;
@@ -38,8 +40,14 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   // stage passes the vertex shader's primitives on to the rasterizer; without that it only streams output
   uint32_t InputPrimitive;
   bool PassThrough;
-  // the lines it passes on are quadrilaterals (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
+  // the lines it passes on are quadrilaterals, or its lines and wireframe triangles' edges follow the diamond rule
+  // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA), and its triangles take the depth bias in the mesh stage
   bool QuadLines;
+  bool DiamondLines;
+  bool DepthBias;
+  // a target-independent rasterizer's forced sample count, whose primitives the mesh stage passes on conservatively
+  // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples); 0 for none
+  uint32_t ForcedSamples;
   bool PipelineStatistics = false;
   bool PixelMinMaxFiltering = true;
 };
@@ -56,6 +64,8 @@ struct MTL_COMPILED_GRAPHICS_PIPELINE {
   // the mesh threadgroups an object threadgroup starts for each primitive: the geometry shader's instances, 1 when
   // the mesh stage only passes primitives on, 0 when it starts none (stream output alone)
   uint32_t MeshInstances;
+  // the geometry shader invocations each mesh threadgroup runs, a thread each (SM50GeometryMeshInvocations); 0 is one
+  uint32_t MeshInvocations;
 };
 
 struct MTL_COMPILED_COMPUTE_PIPELINE {
@@ -68,6 +78,11 @@ struct MTL_COMPILED_TESSELLATION_MESH_PIPELINE {
   uint32_t ThreadsPerPatch;
   // the object threadgroups that share a patch group's mesh threadgroups (tessellation_parts)
   uint32_t Parts;
+  // with stream output its counting pass, and its workloads per object threadgroup and invocations per workload
+  // (SM50StreamOutputTessellationScratch)
+  WMT::RenderPipelineState StreamOutputCount;
+  uint32_t SOWorkloads;
+  uint32_t SOInvocations;
 };
 
 namespace std {
@@ -80,9 +95,10 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.DomainShader);
     state.add((size_t)v.GeometryShader);
     state.add((size_t)v.InputLayout);
-    /* don't add blend */
-    // state.add((size_t)v.BlendState);
+    // the blending the pipeline takes of its state, which states made apart share (IMTLD3D11BlendState::PipelineHash)
+    state.add(v.BlendState ? v.BlendState->PipelineHash(v.NumColorAttachments) : 0);
     state.add((size_t)v.DepthStencilFormat);
+    state.add(v.DepthUnorm24);
     state.add((size_t)v.TopologyClass);
     state.add((size_t)v.IndexBufferFormat);
     state.add((size_t)v.GSStripTopology);
@@ -96,6 +112,9 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.InputPrimitive);
     state.add((size_t)v.PassThrough);
     state.add(v.QuadLines);
+    state.add(v.DiamondLines);
+    state.add(v.DepthBias);
+    state.add(v.ForcedSamples);
     state.add(v.PipelineStatistics);
     state.add(v.PixelMinMaxFiltering);
     state.add((size_t)v.SampleCount);
@@ -115,52 +134,15 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
       if (x.ColorAttachmentFormats[i] != y.ColorAttachmentFormats[i])
         return false;
     }
-    if (x.BlendState != y.BlendState) {
-      D3D11_BLEND_DESC1 x_, y_;
-      x.BlendState->GetDesc1(&x_);
-      y.BlendState->GetDesc1(&y_);
-      if (x_.IndependentBlendEnable != y_.IndependentBlendEnable)
-        return false;
-      if (x_.AlphaToCoverageEnable != y_.AlphaToCoverageEnable)
-        return false;
-      uint32_t num_blend_target =
-          x_.IndependentBlendEnable ? x.NumColorAttachments : 1;
-      for (unsigned i = 0; i < num_blend_target; i++) {
-        auto &blend_target_x = x_.RenderTarget[i];
-        auto &blend_target_y = y_.RenderTarget[i];
-        if (blend_target_x.RenderTargetWriteMask !=
-            blend_target_y.RenderTargetWriteMask)
-          return false;
-        if (blend_target_x.BlendEnable != blend_target_y.BlendEnable)
-          return false;
-        if (blend_target_x.LogicOpEnable != blend_target_y.LogicOpEnable)
-          return false;
-        if (blend_target_x.BlendEnable) {
-          if (blend_target_x.BlendOp != blend_target_y.BlendOp)
-            return false;
-          if (blend_target_x.BlendOpAlpha != blend_target_y.BlendOpAlpha)
-            return false;
-          if (blend_target_x.SrcBlend != blend_target_y.SrcBlend)
-            return false;
-          if (blend_target_x.SrcBlendAlpha != blend_target_y.SrcBlendAlpha)
-            return false;
-          if (blend_target_x.DestBlend != blend_target_y.DestBlend)
-            return false;
-          if (blend_target_x.DestBlendAlpha != blend_target_y.DestBlendAlpha)
-            return false;
-        }
-        if (blend_target_x.LogicOpEnable) {
-          if (blend_target_x.LogicOp != blend_target_y.LogicOp)
-            return false;
-        }
-      }
-    }
+    if (x.BlendState != y.BlendState &&
+        (!x.BlendState || !y.BlendState || !x.BlendState->PipelineEqual(y.BlendState, x.NumColorAttachments)))
+      return false;
     return (x.VertexShader == y.VertexShader) &&
            (x.PixelShader == y.PixelShader) && (x.HullShader == y.HullShader) &&
            (x.DomainShader == y.DomainShader) && 
            (x.GeometryShader == y.GeometryShader) &&
            (x.InputLayout == y.InputLayout) &&
-           (x.DepthStencilFormat == y.DepthStencilFormat) &&
+           (x.DepthStencilFormat == y.DepthStencilFormat) && (x.DepthUnorm24 == y.DepthUnorm24) &&
            (x.TopologyClass == y.TopologyClass) &&
            (x.RasterizationEnabled == y.RasterizationEnabled) &&
            (x.GSStripTopology == y.GSStripTopology) &&
@@ -171,6 +153,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.ClipDistances == y.ClipDistances) &&
            (x.GSPassthrough == y.GSPassthrough) && (x.SOLayout == y.SOLayout) &&
            (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.QuadLines == y.QuadLines) &&
+           (x.DiamondLines == y.DiamondLines) && (x.DepthBias == y.DepthBias) && (x.ForcedSamples == y.ForcedSamples) &&
            (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelMinMaxFiltering == y.PixelMinMaxFiltering);
   }
 };

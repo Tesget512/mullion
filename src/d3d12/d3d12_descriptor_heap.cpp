@@ -112,6 +112,14 @@ struct ShaderVisibleDescriptorGPUStorage {
 // a GPU handle is the descriptor's address, so both kinds of handle step by its size
 static_assert(sizeof(ShaderVisibleDescriptorGPUStorage) == 1 << EMBEDDED_DESCRIPTOR_HANDLE::kIncrementBits);
 
+// a multisample view's sample pattern, and a view of planes' sample count (SM50_TEXTURE_MULTISAMPLE_METADATA)
+static uint64_t
+PlanesMetadata(Texture *texture) {
+  return (texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
+         (texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0) |
+         uint64_t(texture->plane_count) << SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT;
+}
+
 inline uint64_t
 TextureMetadata(uint32_t array_length, float min_lod) {
   return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
@@ -276,8 +284,7 @@ public:
         gpu_storage.SRVTexture.metadata =
             TextureMetadata(Texture->arrayLength(View), 0) |
             (Texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
-            (Texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
-            (Texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0);
+            PlanesMetadata(Texture);
       gpu_storage.SRVTexture.padding[0] = std::bit_cast<uint64_t>(BorderRange);
       // the view's place in its resource, which sampler feedback is recorded for: the first mip and how many mips the
       // resource has, a byte each, then 16 bits each for the first slice and the resource's width and height
@@ -321,7 +328,9 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
       gpu_storage.UAVTexture.metadata =
-          WSize ? (uint64_t)FirstWSlice << 32 | WSize : TextureMetadata(Texture->arrayLength(View), 0) | MinMipFeedback;
+          WSize ? (uint64_t)FirstWSlice << 32 | WSize
+                : TextureMetadata(Texture->arrayLength(View), 0) | MinMipFeedback |
+                      (Texture->plane_count ? PlanesMetadata(Texture) : 0);
       // backing allocation, then first slice and mip as DWORDs, for aliased 64-bit atomics
       if (texture_view.allocation->buffer() && texture_view.allocation->bufferGpuAddress() && View.mip_start == 0 &&
           View.array_start == 0 && Texture->bytesPerRow() >= 8 && Texture->width() <= 65535 &&
@@ -353,8 +362,11 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (UAVBuffer) {
         auto [buffer_view, first] = UAVBuffer->view_(View, UAVBuffer->current(), Slice.firstElement);
+        uint32_t low = buffer_view.gpu_resource_id
+            ? uint32_t(first)
+            : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(UAVBuffer->pixelFormat(View))));
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | first;
+        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
         gpu_storage.UAVTexelBuffer.padding[0] = UAVBuffer->current()->gpuAddress();
         gpu_storage.UAVTexelBuffer.padding[1] = UAVBuffer->current()->gpuAddress() + Slice.byteOffset;
       } else {
@@ -402,8 +414,11 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (Buffer) {
         auto [buffer_view, first] = Buffer->view_(View, Buffer->current(), Slice.firstElement);
+        uint32_t low = buffer_view.gpu_resource_id
+            ? uint32_t(first)
+            : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(Buffer->pixelFormat(View))));
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | first;
+        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
         gpu_storage.UAVTexelBuffer.padding[1] = Buffer->current()->gpuAddress() + Slice.byteOffset;
       } else {
         gpu_storage.UAVTexelBuffer.resource_id = 0;
@@ -482,7 +497,14 @@ public:
           (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
         gpu_storage.UAVBuffer.pointer = device_->GetNullBuffer();
       else
-        AddUnboundTexture(gpu_storage, TextureType(D3D12_SRV_DIMENSION(pDesc->ViewDimension)), pDesc->Format, true);
+        // a multisample one is a view of planes, a 2D array (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
+        AddUnboundTexture(
+            gpu_storage,
+            pDesc->ViewDimension == UAV_DIMENSION_TEXTURE2DMS || pDesc->ViewDimension == UAV_DIMENSION_TEXTURE2DMSARRAY
+                ? WMTTextureType2DArray
+                : TextureType(D3D12_SRV_DIMENSION(pDesc->ViewDimension)),
+            pDesc->Format, true
+        );
     }
     return S_OK;
   }
@@ -731,7 +753,7 @@ public:
           -D3D12_FLOAT32_MAX,
           D3D12_FLOAT32_MAX
       };
-      HRESULT hr = AddSampler(0, &unwritten);
+      HRESULT hr = AddSampler(0, &unwritten, false);
       if (FAILED(hr))
         return hr;
       std::fill(samplers_.begin() + 1, samplers_.end(), samplers_[0]);
@@ -795,20 +817,24 @@ public:
 
 
   virtual HRESULT
-  AddSampler(UINT Index, const D3D12_SAMPLER_DESC *pDesc) {
+  AddSampler(UINT Index, const D3D12_SAMPLER_DESC *pDesc, bool IntegerBorder) {
     if (!pDesc)
       return FAIL(E_INVALIDARG);
     if (Index >= samplers_.size())
       return FAIL(E_INVALIDARG);
 
     MTLD3D12CachedSampler cached;
-    HRESULT hr = GetSampler(device_, *pDesc, cached);
+    HRESULT hr = GetSampler(device_, *pDesc, cached, IntegerBorder);
     // Metal made no sampler state: the descriptor keeps the sampler it had
     if (FAILED(hr))
       return hr;
     auto &sampler = cached.sampler;
-    if (cached.emulations & ~device_->sampler_emulations)
-      device_->sampler_emulations |= cached.emulations;
+    // MULLION_D3D12_MINMAX_FILTER=0 leaves the minimum and maximum filters' emulation out of pipelines (A/B runs): such
+    // samplers then filter as Metal's do
+    static const bool minmax_filter = env::getEnvVar("MULLION_D3D12_MINMAX_FILTER") != "0";
+    auto emulations = minmax_filter ? cached.emulations : cached.emulations & ~uint64_t(SM50_SHADER_FLAG_NO_MINMAX_FILTER);
+    if (emulations & ~device_->sampler_emulations)
+      device_->sampler_emulations |= emulations;
     if (trace::On(trace::Shader) &&
         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
       TraceSampler(*pDesc, cached.emulations & SM50_SHADER_FLAG_NO_CUSTOM_BORDER);
@@ -818,7 +844,7 @@ public:
       gpu_storage.sampler = sampler->sampler_state_handle;
       gpu_storage.cube_sampler = sampler->sampler_state_cube_handle;
       gpu_storage.metadata = sampler->metadata;
-      SM50_SAMPLER_BORDER border{sampler->sampler_state_white_handle};
+      SM50_SAMPLER_BORDER border{sampler->sampler_state_white_handle, sampler->integer_border};
       std::copy_n(sampler->border_color, 4, border.color);
       SetBorder(Index, border);
     }

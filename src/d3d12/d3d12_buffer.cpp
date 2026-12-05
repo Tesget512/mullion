@@ -36,6 +36,8 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_HEAP_PROPERTIES heap_props_;
   D3D12_HEAP_FLAGS heap_flags_;
   bool reserved_ = false;
+  // a Metal buffer of its own over the application's memory (MTLD3D12Device::ImportedBuffer)
+  bool imported_ = false;
   // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
@@ -43,6 +45,14 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
 
 public:
   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
+
+  HRESULT STDMETHODCALLTYPE
+  SetName(const WCHAR *name) override {
+    HRESULT hr = MTLD3D12Pageable<MTLD3D12Resource>::SetName(name);
+    if (buffer && buffer->current())
+      LabelForCapture(buffer->current()->buffer().handle, name);
+    return hr;
+  }
 
   HRESULT
   Initialize(
@@ -126,7 +136,13 @@ public:
     else
       device_->RegisterReadOnlyResidencyAndVA(buffer->current());
     const bool allocated_on_heap = buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap);
-    residency_registered_ = !allocated_on_heap;
+    const bool needs_placed_uav_residency =
+        allocated_on_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) && is_uav;
+    if (needs_placed_uav_residency)
+      device_->RegisterResidency(buffer->current()->buffer());
+    residency_registered_ = !allocated_on_heap || needs_placed_uav_residency;
+    if ((imported_ = pHeap && pHeap->memory))
+      device_->ImportedBuffer(true);
 
     return S_OK;
   };
@@ -134,6 +150,8 @@ public:
   // the address is another buffer's to have at once, as one placed where this was has it; the buffer itself stays for
   // the work in flight
   ~MTLD3D12Buffer() {
+    if (imported_)
+      device_->ImportedBuffer(false);
     if (!buffer || !buffer->current()->buffer())
       return;
     device_->UnregisterVA(buffer->current());

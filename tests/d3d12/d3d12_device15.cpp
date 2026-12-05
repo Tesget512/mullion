@@ -1,5 +1,5 @@
 // contract: the device answers ID3D12Device11 to ID3D12Device15 with their methods in Microsoft's slots (d3d12.idl of
-// microsoft/DirectX-Headers, SDK 620: declared here and in d3d12_device14.hpp, not from Mullion's own copy), and
+// microsoft/DirectX-Headers, SDK 620: declared in d3d12_device14.hpp, not from Mullion's own copy), and
 // ID3D12Device15's TryCreate* return S_OK, or E_INVALIDARG (DirectX-Specs, D3D12 Revised Create Views) for a view the
 // device refuses: here views in a format their texture cannot be read as, and a depth view of a texture that allows
 // none, the views d3d12_refused_views holds Create* to. a view made through a slot is then used as its kind: a clear
@@ -8,58 +8,13 @@
 #include "d3d12_test.hpp"
 #include "d3d12_device14.hpp"
 
-#ifndef __ID3D12Device15_INTERFACE_DEFINED__
-#define __ID3D12Device15_INTERFACE_DEFINED__
-typedef struct D3D12_TRIM_NOTIFICATION {
-  void *pContext;
-  UINT Flags;
-  UINT64 NumBytesToTrim;
-} D3D12_TRIM_NOTIFICATION;
-typedef void(__stdcall *D3D12_PFN_TRIM_NOTIFICATION_CALLBACK)(const D3D12_TRIM_NOTIFICATION *);
-typedef struct D3D12_REGISTER_TRIM_NOTIFICATION {
-  D3D12_PFN_TRIM_NOTIFICATION_CALLBACK pfnCallback;
-  void *pContext;
-  DWORD CallbackCookie;
-} D3D12_REGISTER_TRIM_NOTIFICATION;
-typedef enum D3D12_QUERY_HEAP_FLAGS { D3D12_QUERY_HEAP_FLAG_NONE = 0 } D3D12_QUERY_HEAP_FLAGS;
-MIDL_INTERFACE("76cff76f-1e9b-4450-8cdc-34f1af788e5b")
-ID3D12Device15 : public ID3D12Device14 {
-  virtual HRESULT STDMETHODCALLTYPE RegisterTrimNotificationCallback(D3D12_REGISTER_TRIM_NOTIFICATION *) = 0;
-  virtual HRESULT STDMETHODCALLTYPE UnregisterTrimNotificationCallback(DWORD) = 0;
-  virtual HRESULT STDMETHODCALLTYPE TryCreateShaderResourceView(
-      ID3D12Resource *, const D3D12_SHADER_RESOURCE_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE
-  ) = 0;
-  virtual HRESULT STDMETHODCALLTYPE TryCreateUnorderedAccessView(
-      ID3D12Resource *, ID3D12Resource *, const D3D12_UNORDERED_ACCESS_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE
-  ) = 0;
-  virtual HRESULT STDMETHODCALLTYPE TryCreateConstantBufferView(
-      const D3D12_CONSTANT_BUFFER_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE
-  ) = 0;
-  virtual HRESULT STDMETHODCALLTYPE TryCreateSampler2(const D3D12_SAMPLER_DESC2 *, D3D12_CPU_DESCRIPTOR_HANDLE) = 0;
-  virtual HRESULT STDMETHODCALLTYPE TryCreateRenderTargetView(
-      ID3D12Resource *, const D3D12_RENDER_TARGET_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE
-  ) = 0;
-  virtual HRESULT STDMETHODCALLTYPE TryCreateDepthStencilView(
-      ID3D12Resource *, const D3D12_DEPTH_STENCIL_VIEW_DESC *, D3D12_CPU_DESCRIPTOR_HANDLE
-  ) = 0;
-  virtual HRESULT STDMETHODCALLTYPE TryCreateSamplerFeedbackUnorderedAccessView(
-      ID3D12Resource *, ID3D12Resource *, D3D12_CPU_DESCRIPTOR_HANDLE
-  ) = 0;
-  virtual HRESULT STDMETHODCALLTYPE CreateQueryHeap1(
-      const D3D12_QUERY_HEAP_DESC *, D3D12_QUERY_HEAP_FLAGS, REFIID, void **
-  ) = 0;
-  virtual HRESULT STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT, UINT, void *) = 0;
-};
-__CRT_UUID_DECL(ID3D12Device15, 0x76cff76f, 0x1e9b, 0x4450, 0x8c, 0xdc, 0x34, 0xf1, 0xaf, 0x78, 0x8e, 0x5b)
-#endif
-
 static void __stdcall
 trimmed(const D3D12_TRIM_NOTIFICATION *) {}
 
 int
 main() {
   ComPtr<ID3D12Device> base;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&base)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&base)));
   UINT failed = 0;
   auto expect = [&](bool holds, const char *what) {
     if (!holds)

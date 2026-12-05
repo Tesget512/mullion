@@ -152,6 +152,9 @@ struct GSDispatchArgumentsMarshal {
   WMT::Buffer so_targets_buffer;
   uint64_t so_targets_va;
   uint32_t so_invocations;
+  // a tessellated draw's instead (control_points not 0): its patches' control points and patch groups, its grid's
+  // `parts`, and its stream output's workloads per object threadgroup, each of `so_invocations`
+  uint32_t control_points = 0, patch_per_group = 0, so_workloads = 0;
 };
 
 // see MullionDrawAutoMarshal
@@ -245,11 +248,16 @@ struct RenderEncoderData : EncoderData {
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   bool statistics_separate_rasterization = false;
-  // the bound geometry pipeline's stream output counting pass and geometry instances, and the last draw's targets
+  // the bound geometry pipeline's stream output counting pass and geometry instances, and the last draw's targets.
+  // a tessellation pipeline's counting pass, and its workloads per object threadgroup and invocations per workload
+  // (SM50StreamOutputTessellationScratch)
   WMT::RenderPipelineState so_count_pso = {};
   uint32_t so_geometry_instances = 1;
+  uint32_t so_workloads = 0, so_workload_invocations = 0;
   // the bound geometry pipeline's mesh threadgroups per object threadgroup and primitive (MeshInstances)
   uint32_t geometry_mesh_instances = 0;
+  // and the geometry shader invocations each of them runs (MeshInvocations)
+  uint32_t geometry_mesh_invocations = 1;
   WMT::Buffer so_targets = {};
   // the scratch area the encoder's indirect draws with stream output share: its buffer, GPU address and size
   WMT::Buffer so_scratch = {};
@@ -278,6 +286,7 @@ struct ClearEncoderData : EncoderData {
     std::pair<float, uint8_t> depth_stencil;
   };
   TextureViewRef attachment;
+  WMTPixelFormat format = WMTPixelFormatInvalid;
   unsigned clear_dsv;
   unsigned array_length;
   unsigned depth_plane = 0;
@@ -535,12 +544,13 @@ public:
   // a geometry pipeline's draw with stream output (SM50_STREAM_OUTPUT_TARGETS): `draw` encodes it, and it runs twice,
   // once counting each geometry invocation's primitives (at most `invocations` per object threadgroup) and, after a
   // barrier, again writing them. no `warps` is an indirect draw's, whose object threadgroups and scratch the GS
-  // dispatch marshal sets. returns the targets' GPU address
+  // dispatch marshal sets. a tessellated draw's object threadgroups have `workloads` each, of `invocations` each.
+  // returns the targets' GPU address
   template <typename Draw>
   uint64_t
-  encodeStreamOutputDraw(uint32_t warps, uint32_t instances, uint32_t invocations, Draw &&draw) {
+  encodeStreamOutputDraw(uint32_t warps, uint32_t instances, uint32_t invocations, Draw &&draw, uint32_t workloads = 0) {
     auto encoder = currentRenderEncoder();
-    auto [offset, address] = encodeStreamOutputTargets(warps, instances, invocations);
+    auto [offset, address] = encodeStreamOutputTargets(warps, instances, invocations, workloads);
     for (auto type : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer}) {
       auto &cmd = encodeRenderCommand<wmtcmd_render_setbuffer>();
       cmd.type = type;
@@ -556,7 +566,8 @@ public:
       auto &barrier = encodeRenderCommand<wmtcmd_render_memory_barrier>();
       barrier.type = WMTRenderCommandMemoryBarrier;
       barrier.scope = WMTBarrierScopeBuffers;
-      barrier.stages_after = WMTRenderStageMesh;
+      // a tessellated draw's object stage writes the filled sizes
+      barrier.stages_after = WMTRenderStagePreRaster;
       barrier.stages_before = written_before;
     };
     pass(encoder->so_count_pso, WMTRenderStagePreRaster);
@@ -600,6 +611,7 @@ public:
     resview_ = {{}};
     om_uav_ = {{}};
     cs_uav_ = {{}};
+    so_ = {{}};
   }
 
   template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);
@@ -614,7 +626,13 @@ public:
       uint64_t argument_buffer_offset
   );
   // the targets' offset in the encoder's `so_targets`, and their GPU address
-  std::pair<uint64_t, uint64_t> encodeStreamOutputTargets(uint32_t warps, uint32_t instances, uint32_t invocations);
+  std::pair<uint64_t, uint64_t>
+  encodeStreamOutputTargets(uint32_t warps, uint32_t instances, uint32_t invocations, uint32_t workloads);
+  // the tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES) a tessellated draw's object and mesh
+  // stages read, made with the first and bound once a render pass
+  void encodeTessellationTemplates();
+  WMT::Reference<WMT::Buffer> tessellation_templates_;
+  uint64_t tessellation_templates_encoder_ = ~0ull;
 
   // per stream, the primitives stream output has written and those it would have with room (D3D11_QUERY_DATA_SO_STATISTICS),
   // counted on by every draw; a query is the difference between two copies of it
@@ -709,14 +727,16 @@ public:
   encodeGSDispatchArgumentsMarshal(
       WMT::Buffer draw_args, uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t vertex_count_per_warp,
       WMT::Buffer dispatch_args, uint64_t dispatch_args_resource_id, uint32_t write_offset, uint64_t max_object_threadgroups,
-      uint32_t parts, uint64_t origins_va, uint64_t so_targets_va = 0, uint32_t so_invocations = 0
+      uint32_t parts, uint64_t origins_va, uint64_t so_targets_va = 0, uint32_t so_invocations = 0,
+      uint32_t control_points = 0, uint32_t patch_per_group = 0, uint32_t so_workloads = 0
   ) {
     assert(encoder_current->type == EncoderType::Render);
     auto data = static_cast<RenderEncoderData *>(encoder_current);
     data->gs_arg_marshal_tasks.push_back(
         {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
          dispatch_args_resource_id + write_offset, vertex_count_per_warp, parts, origins_va,
-         so_targets_va ? data->so_targets : WMT::Buffer{}, so_targets_va, so_invocations}
+         so_targets_va ? data->so_targets : WMT::Buffer{}, so_targets_va, so_invocations, control_points,
+         patch_per_group, so_workloads}
     );
   }
 
@@ -902,6 +922,8 @@ public:
   void bumpVisibilityResultOffset();
   void beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
   void endVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
+  // the next draw counts in a segment of its own, not in the one the draws before it counted in
+  void splitVisibilityResult();
   bool pipelineStatisticsActive() const { return !pipeline_queries_.empty(); }
   void countPipelineStatistics(PipelineStatisticsDraw draw);
   void countComputePipelineStatistics(WMTSize groups, WMT::Buffer arguments = {}, uint64_t arguments_offset = 0);

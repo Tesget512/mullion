@@ -70,7 +70,7 @@ public:
     this->handle = copy.handle;
     this->retain();
   }
-  Reference(Reference &&move) {
+  Reference(Reference &&move) noexcept {
     this->handle = move.handle;
     move.handle = NULL_OBJECT_HANDLE;
   }
@@ -99,7 +99,7 @@ public:
     return *this;
   }
   Reference &
-  operator=(Reference &&move) {
+  operator=(Reference &&move) noexcept {
     if (this->handle != NULL_OBJECT_HANDLE)
       this->release();
     this->handle = move.handle;
@@ -768,6 +768,10 @@ class FXDenoisedScaler : public Object {
 public:
 };
 
+class FXFrameInterpolator : public Object {
+public:
+};
+
 class LogContainer : public Object {
 public:
   std::vector<Object>
@@ -943,11 +947,18 @@ public:
   }
 
   void
+  encodeFrameInterpolation(FXFrameInterpolator interpolator, const WMTFXFrameInterpolateArgs &args) {
+    MTLCommandBuffer_encodeFrameInterpolation(handle, interpolator, &args, false);
+  }
+
+  void
   encodeTemporalScale(
       FXTemporalScaler scaler, Texture color, Texture output, Texture depth, Texture motion, Texture exposure,
-      Fence fence, const WMTFXTemporalScalerProps &props
+      Texture reactive, Fence fence, const WMTFXTemporalScalerProps &props
   ) {
-    MTLCommandBuffer_encodeTemporalScale(handle, scaler, color, output, depth, motion, exposure, fence, &props);
+    MTLCommandBuffer_encodeTemporalScale(
+        handle, scaler, color, output, depth, motion, exposure, reactive, fence, &props
+    );
   }
 };
 
@@ -1110,13 +1121,19 @@ public:
   void
   encodeTemporalScale(
       FXTemporalScaler scaler, Texture color, Texture output, Texture depth, Texture motion, Texture exposure,
-      Fence fence, const WMTFXTemporalScalerProps &props
+      Texture reactive, Fence fence, const WMTFXTemporalScalerProps &props
   ) {
-    MTL4CommandBuffer_encodeTemporalScale(handle, scaler, color, output, depth, motion, exposure, fence, &props);
+    MTL4CommandBuffer_encodeTemporalScale(
+        handle, scaler, color, output, depth, motion, exposure, reactive, fence, &props
+    );
   }
   void
   encodeDenoisedScale(FXDenoisedScaler scaler, const WMTFXDenoisedScaleArgs &args) {
     MTLCommandBuffer_encodeDenoisedScale(handle, scaler, &args, true);
+  }
+  void
+  encodeFrameInterpolation(FXFrameInterpolator interpolator, const WMTFXFrameInterpolateArgs &args) {
+    MTLCommandBuffer_encodeFrameInterpolation(handle, interpolator, &args, true);
   }
 };
 
@@ -1348,6 +1365,7 @@ public:
     info.compute_function = compute_function;
     info.tgsize_is_multiple_of_sgwidth = false;
     info.immutable_buffers = 0;
+    info.max_total_threads_per_threadgroup = 0;
     info.keep_for_binary_archive = false;
     info.binary_archives_for_lookup.set(nullptr);
     info.num_binary_archives_for_lookup = 0;
@@ -1364,6 +1382,7 @@ public:
     info.compute_function = compute_function;
     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
     info.immutable_buffers = 0;
+    info.max_total_threads_per_threadgroup = 0;
     info.keep_for_binary_archive = false;
     info.binary_archives_for_lookup.set(nullptr);
     info.num_binary_archives_for_lookup = 0;
@@ -1537,6 +1556,12 @@ public:
     return Reference<FXDenoisedScaler>(MTLDevice_newDenoisedScaler(handle, &info, metal4));
   }
 
+  // empty where the device has none (before macOS 27)
+  Reference<FXFrameInterpolator>
+  newFrameInterpolator(const WMTFXFrameInterpolatorInfo &info, bool metal4) {
+    return Reference<FXFrameInterpolator>(MTLDevice_newFrameInterpolator(handle, &info, metal4));
+  }
+
   Reference<BinaryArchive>
   newBinaryArchive(const char *url, Reference<Error> &error) {
     return Reference<BinaryArchive>(MTLDevice_newBinaryArchive(handle, url, error.out()));
@@ -1555,6 +1580,13 @@ public:
   bool
   supportsFXDenoisedScaler(bool metal4) {
     return MTLDevice_supportsFXDenoisedScaler(handle, metal4);
+  }
+
+  WMTFXTemporalScalerSupport
+  temporalScalerSupport() {
+    WMTFXTemporalScalerSupport support;
+    MTLDevice_temporalScalerSupport(handle, &support);
+    return support;
   }
 
   void
@@ -1762,6 +1794,7 @@ InitializeComputePipelineInfo(WMTComputePipelineInfo &info) {
   info.fail_on_binary_archive_miss = false;
   info.tgsize_is_multiple_of_sgwidth = false;
   info.immutable_buffers = 0;
+  info.max_total_threads_per_threadgroup = 0;
   info.support_indirect_command_buffers = false;
 }
 

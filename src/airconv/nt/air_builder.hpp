@@ -2,11 +2,23 @@
 #pragma once
 
 #include "llvm/ADT/APFloat.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 
 namespace llvm::air {
+
+// a function that reads and writes no memory: ReadNone up to LLVM 15, memory(none) after, whose verifier rejects
+// ReadNone on a function
+inline Attribute
+ReadNoneAttribute(LLVMContext &Context) {
+#if LLVM_VERSION_MAJOR >= 16
+  return Attribute::getWithMemoryEffects(Context, MemoryEffects::none());
+#else
+  return Attribute::get(Context, Attribute::AttrKind::ReadNone);
+#endif
+}
 
 struct sample_level {
   Value *lod;
@@ -89,6 +101,9 @@ public:
   Value *Paired = nullptr;
   // true where the texture stands for an unbound one (SM50_TEXTURE_METADATA_UNBOUND): what it answers is dropped
   Value *Unbound = nullptr;
+  // a multisample texture's plane count, nonzero where it is a 2D array of a layer per slice and sample, read where
+  // SingleSample holds (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
+  Value *Planes = nullptr;
 };
 
 enum class Signedness { DontCare, Signed, Unsigned };
@@ -118,6 +133,8 @@ public:
   bool noMinMaxFilter = false;
   // simd_is_helper_thread() answers true for every pixel lane (AMDRadeonX6000MTLDriver): no lane is told apart as a helper
   bool noHelperQuery = false;
+  bool noComparePointZero = false;
+  bool noAnisoBias = false;
 };
 
 struct TextureOperationInfo {
@@ -324,15 +341,24 @@ public:
   bool DiscardWrites = false;
   // a pixel shader's flag of whether its run still writes memory, which a discard clears
   Value *Live = nullptr;
+  // SM 6.7's programmable offsets: an int3 of a sample's texel offsets computed at run time, which its operations take
+  // in place of their immediate ones while it is set
+  Value *TexelOffsets = nullptr;
   // a pixel shader's render target samples all lie at the pixel center (D3D11.3 19.2.4.1)
   bool CenteredSamples = false;
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
   bool PairedSamples = false;
+  // a pixel shader of a target-independent rasterizer rasterizes one sample, and evaluates its inputs at the samples
+  // of the standard pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
+  uint32_t ForcedSamples = 0;
   // a pixel shader's covered samples and the state's sample mask, where D3D takes a centroid among the covered samples
   // in the mask (D3D11.3 3.5.5) and Metal among all covered: null where they agree
   Value *CentroidCoverage = nullptr, *CentroidMask = nullptr;
   // what a rasterized position's x and y are multiplied by (SM50_BINDING_INDEX_RASTER_SCALE), null for none
   Value *RasterScale = nullptr;
+  // a view instanced draw's view (SM50_VIEW_INSTANCE), and in the stage before the rasterizer its location, which the
+  // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
+  Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
   bool HasAtomicMinMax64() const { return !options.noAtomicMinMax64; }
   bool HasBufferAtomicMinMax64() const { return options.bufferAtomicMinMax64; }
@@ -646,6 +672,16 @@ public:
     return options.noMinMaxFilter;
   }
 
+  bool
+  noComparePointZero() const {
+    return options.noComparePointZero;
+  }
+
+  bool
+  noAnisoBias() const {
+    return options.noAnisoBias;
+  }
+
   // a comparison takes a denormal reference as its sign's zero (D3D11.3 22.4.3); Metal compares it as it is
   Value *
   getDenormToZero(Value *Operand) {
@@ -665,6 +701,9 @@ protected:
 
   // calls `Fn` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);
+  // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
+  SmallVector<Value *, 2>
+  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
 
   // whether the module is AIR 2.7 (Metal 3.2) or later
   bool IsAIR27();
@@ -678,14 +717,15 @@ protected:
     switch (Texture.kind) {
     case Texture::texture1d:
     case Texture::texture1d_array:
-      return getInt(ImmOffset[0]);
+      return TexelOffsets ? builder.CreateExtractElement(TexelOffsets, uint64_t(0)) : getInt(ImmOffset[0]);
     case Texture::texture2d:
     case Texture::texture2d_array:
     case Texture::depth2d:
     case Texture::depth2d_array:
-      return getInt2(ImmOffset[0], ImmOffset[1]);
+      return TexelOffsets ? builder.CreateShuffleVector(TexelOffsets, ArrayRef<int>{0, 1})
+                          : getInt2(ImmOffset[0], ImmOffset[1]);
     case Texture::texture3d:
-      return getInt3(ImmOffset[0], ImmOffset[1], ImmOffset[2]);
+      return TexelOffsets ? TexelOffsets : getInt3(ImmOffset[0], ImmOffset[1], ImmOffset[2]);
     default:
       break;
     }

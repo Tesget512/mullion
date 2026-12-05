@@ -36,6 +36,7 @@
 #include <fstream>
 #include <mutex>
 #include <array>
+#include <map>
 #include <unordered_set>
 #include <deque>
 #include <variant>
@@ -182,6 +183,29 @@ PixelShaderVaryings(const D3D12_SHADER_BYTECODE &PS) {
       break;
     }
   return scalars;
+}
+
+// a target-independent rasterizer (D3D11.3 3.5.6.2): a forced sample count over one with render targets, of one sample,
+// which Metal cannot rasterize, its pipelines rasterizing their targets' count; and without targets (3.5.6.4) one this
+// GPU does not rasterize. Mullion has it for a vertex shader's triangles and points, which a pixel shader draws in solid
+// fill: the conservative hull of the pixels each touches at one raster sample, in whose pixels the shader finds the
+// forced samples covered (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+static bool
+TargetIndependent(
+    WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_SHADER_BYTECODE &MS
+) {
+  uint32_t samples = pDesc->RasterizerState.ForcedSampleCount;
+  bool targets = false;
+  for (unsigned i = 0; i < pDesc->NumRenderTargets && i < std::size(pDesc->RTVFormats); i++)
+    targets |= pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN;
+  bool unrasterized =
+      !targets && pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && RasterSampleCount(device, samples) < samples;
+  return (targets || unrasterized) && samples > 1 && pDesc->SampleDesc.Count <= 1 &&
+         pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF &&
+         pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_SOLID &&
+         pDesc->PS.pShaderBytecode && !MS.pShaderBytecode && !pDesc->GS.pShaderBytecode && !pDesc->HS.pShaderBytecode &&
+         (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
+          pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT);
 }
 
 // the scalar varyings a vertex shader gives the stage after it: four for each register of its output signature that is
@@ -372,7 +396,8 @@ template <typename Desc>
 static HRESULT
 GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
                D3D12_SHADER_BYTECODE as = {}, D3D12_SHADER_BYTECODE ms = {},
-               const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr) {
+               const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr,
+               const D3D12_VIEW_INSTANCING_DESC *views = nullptr) {
   Sha1HashState h;
   bool valid = true;
   auto hash = [&](const auto &...values) { (h.update(values), ...); };
@@ -445,6 +470,11 @@ GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
     auto &[sample_count, quality] = samples;
     hash(mask, cut, topology, count, dsv, sample_count, quality);
     bytes(formats, count * sizeof(*formats));
+    if (views && views->ViewInstanceCount) {
+      auto &[view_count, locations, view_flags] = *views;
+      hash(view_count, view_flags);
+      bytes(locations, view_count * sizeof(*locations));
+    }
   }
   key = h.final();
   return valid ? S_OK : FAIL(E_INVALIDARG);
@@ -457,8 +487,9 @@ PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key) {
 
 HRESULT
 PipelineKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, bool DepthBounds,
-            D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2) {
-  return GetPipelineKey(Desc, Key, DepthBounds, AS, MS, DepthStencil2);
+            D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2,
+            const D3D12_VIEW_INSTANCING_DESC *Views) {
+  return GetPipelineKey(Desc, Key, DepthBounds, AS, MS, DepthStencil2, Views);
 }
 
 WMT::Reference<WMT::Function>
@@ -494,10 +525,10 @@ CompileFunction(
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       auto &[next, type, mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips,
-             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, hull, patch] =
-          *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
+             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull,
+             forced, unorm24] = *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
       hash(mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-           blend, bounds, late, conservative, coarse, rate, quads, hull, patch);
+           blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, unorm24);
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
@@ -510,10 +541,11 @@ CompileFunction(
       break;
     }
     case SM50_SHADER_PSO_GEOMETRY_SHADER: {
-      auto &[next, type, strip, cut, index, primitive, pass, statistics, clips, culls, quads, barycentrics, conservative,
-             flat, noperspective, mesh_only, hull, inner] = *(SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *)arg;
-      hash(strip, cut, index, primitive, pass, statistics, clips, culls, quads, barycentrics, conservative, flat,
-           noperspective, mesh_only, hull, inner);
+      auto &[next, type, strip, cut, index, primitive, pass, statistics, clips, culls, quads, diamonds, biased,
+             barycentrics, conservative, flat, noperspective, mesh_only, hull, inner] =
+          *(SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *)arg;
+      hash(strip, cut, index, primitive, pass, statistics, clips, culls, quads, diamonds, biased, barycentrics,
+           conservative, flat, noperspective, mesh_only, hull, inner);
       break;
     }
     case SM50_SHADER_GS_PASS_THROUGH: {
@@ -522,10 +554,10 @@ CompileFunction(
       break;
     }
     case SM50_SHADER_PSO_TESSELLATOR: {
-      auto &[next, type, factor, size, groups, geometry, conservative, flat, noperspective, barycentrics, native, compute] =
+      auto &[next, type, factor, size, groups, geometry, conservative, flat, noperspective, barycentrics] =
           *(SM50_SHADER_PSO_TESSELLATOR_DATA *)arg;
       // `geometry` is the conversion state of a shader among `shaders`, which tell whether there is one
-      hash(factor, size, groups, conservative, flat, noperspective, barycentrics, native, compute);
+      hash(factor, size, groups, conservative, flat, noperspective, barycentrics);
       break;
     }
     case SM50_SHADER_ROOT_SIGNATURE:
@@ -690,12 +722,11 @@ protected:
   struct PipelineDescriptor {
     std::variant<WMTRenderPipelineInfo, WMTMeshRenderPipelineInfo> info;
     std::vector<WMT::Reference<WMT::Function>> functions;
-    std::unordered_map<uint64_t, WMT::Reference<WMT::RenderPipelineState>> variants;
+    // by RenderTargets' key and the formats of the pass's targets the pipeline does not write, two to a word
+    std::map<std::array<uint64_t, 5>, WMT::Reference<WMT::RenderPipelineState>> variants;
     // the geometry shader that counts pipeline statistics, made when first used
     std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader;
     WMT::Reference<WMT::Function> statistics_gs;
-    // its pixel shader takes SV_PrimitiveID from the compute tessellator's patch varying
-    bool patch_varying = false;
   };
   std::unordered_map<obj_handle_t, PipelineDescriptor> pipeline_descriptors_;
   mullion::mutex render_targets_mutex_;
@@ -703,9 +734,9 @@ protected:
   // after it (an occlusion query and the depth bounds test of a GPU without one), of coarse pixels (variable rate
   // shading), blending only the targets a pass binds, as Metal refuses a pipeline whose shader reads a target it has
   // no format for, with the depth it outputs for a pass that has depth (`depth`) and without it for one that has
-  // none (`bare`), or after the compute tessellator, whose patch is SV_PrimitiveID (`patch`)
+  // none (`bare`)
   std::function<WMT::Reference<WMT::Function>(
-      bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare, bool patch
+      bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare
   )>
       pixel_shader_;
   std::unordered_map<uint32_t, WMT::Reference<WMT::Function>> pixel_shaders_;
@@ -722,7 +753,7 @@ protected:
   MetalPipeline(const WMTMeshRenderPipelineInfo &info, WMT::Reference<WMT::Error> &error) {
     return device_->Archived(info, error, [&](auto &info, auto &error) {
       return device_->GetMTLDevice().newRenderPipelineState(info, error);
-    }, library_key);
+    }, archive_key);
   }
 
   // the Metal pipeline of `info`: on Metal 4, specialized from the device's flexible pipeline of the rest of its state
@@ -739,7 +770,7 @@ protected:
     if (!flexible.enabled)
       return device_->Archived(info, error, [&](auto &info, auto &error) {
         return device_->GetMTLDevice().newRenderPipelineState(info, error);
-      }, library_key);
+      }, archive_key);
     Sha1HashState fixed, colors;
     auto hash = [](Sha1HashState &h, const auto &...values) { (h.update(values), ...); };
     for (auto &[format, rgb, alpha, src_rgb, dst_rgb, src_alpha, dst_alpha, mask, blending] : info.colors)
@@ -835,7 +866,7 @@ protected:
     // without a geometry shader, the mesh stage passes the vertex shader's primitives on to the rasterizer
     bool pass_through;
     bool clip_distance_varyings, cull_distance_varyings;
-    bool quad_lines, barycentrics;
+    bool quad_lines, diamond_lines, depth_bias, barycentrics;
     // conservative rasterization, of the hull of a triangle's pixels where it can, and how the pixel shader
     // interpolates its inputs
     bool conservative, conservative_hull, conservative_inner;
@@ -891,10 +922,12 @@ protected:
     pso_gs.clip_distance_varyings = in.clip_distance_varyings;
     pso_gs.cull_distance_varyings = in.cull_distance_varyings && pso_gs.pass_through;
     pso_gs.quad_lines = in.quad_lines && pass_through && !counting;
+    pso_gs.diamond_lines = in.diamond_lines && !counting && (in.gs || pass_through);
+    pso_gs.depth_bias = in.depth_bias && !counting && (in.gs || pass_through);
     pso_gs.conservative = in.conservative && !counting && (in.gs || pass_through);
     pso_gs.conservative_hull = pso_gs.conservative && in.conservative_hull && !in.gs;
     pso_gs.conservative_inner = in.conservative_inner;
-    pso_gs.barycentrics = in.barycentrics && (pso_gs.quad_lines || pso_gs.conservative);
+    pso_gs.barycentrics = in.barycentrics && (pso_gs.quad_lines || pso_gs.conservative || pso_gs.diamond_lines);
     pso_gs.flat_inputs = in.flat_inputs;
     pso_gs.noperspective_inputs = in.noperspective_inputs;
     so = in.so;
@@ -993,7 +1026,7 @@ protected:
     info.payload_memory_length = mesh_only ? 0
                                  : !counting && SM50StreamOutputDirect(single, !!GS.pShaderBytecode, pass_through)
                                      ? SM50_STREAM_OUTPUT_DIRECT_PAYLOAD_SIZE
-                                     : SM50_GEOMETRY_PAYLOAD_SIZE;
+                                     : SM50GeometryPayloadSize(vertex_registers);
     // `later`: Metal's compile of it into `*target` on a compile thread (DeferredPipeline), as a plain pipeline's.
     // its functions are made here, where what is wrong with the shaders shows, and go with it
     auto log_geometry_pso_fail =
@@ -1244,6 +1277,8 @@ public:
       const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, RenderPipelineInfo &info, bool &dual_source_blending,
       SM50_SHADER_BLEND (&blend)[8]
   ) {
+    if (pDesc->NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
+      return FAIL(E_INVALIDARG);
     HRESULT hr;
     MTL_DXGI_FORMAT_DESC format_desc;
     uint32_t effective_dual_source_rtvs = 0;
@@ -1351,9 +1386,10 @@ public:
     }
 
     // a description left at zero has one sample (Unreal Engine 5's pipelines; vkd3d-proton draws them so). a pass
-    // with no targets rasterizes the forced count (d3d12_command_list.cpp), and its pipeline with it
+    // with no targets rasterizes the forced count (d3d12_command_list.cpp), and its pipeline with it, but for a
+    // target-independent rasterizer's one
     uint32_t samples = !rtv_mask && !dsv_mask && pDesc->RasterizerState.ForcedSampleCount
-                           ? pDesc->RasterizerState.ForcedSampleCount
+                           ? (forced ? 1 : pDesc->RasterizerState.ForcedSampleCount)
                            : std::max(pDesc->SampleDesc.Count, 1u);
     info.raster_sample_count = RasterSampleCount(device_->GetMTLDevice(), samples);
     paired_samples = info.raster_sample_count < samples;
@@ -1366,6 +1402,27 @@ public:
     // never go in them (d3d12_command_allocator.cpp)
     info.support_indirect_command_buffers = std::is_same_v<RenderPipelineInfo, WMTRenderPipelineInfo> ||
                                             device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+
+    uint32_t static_samplers_bit =
+        (pDesc->pRootSignature && static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->NumStaticSamplers)
+            ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS)
+            : 0u;
+    uint32_t common_immutable = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) | static_samplers_bit |
+                                (1u << SM50_BINDING_INDEX_VIEW_INSTANCE);
+    info.immutable_fragment_buffers = common_immutable | (1u << SM50_BINDING_INDEX_DEPTH_RANGES) |
+                                      (1u << SM50_BINDING_INDEX_DEPTH_BOUNDS) |
+                                      (1u << SM50_BINDING_INDEX_SHADING_RATE);
+    if constexpr (std::is_same_v<RenderPipelineInfo, WMTRenderPipelineInfo>) {
+      info.immutable_vertex_buffers =
+          common_immutable | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) | (1u << SM50_BINDING_INDEX_RASTER_SCALE);
+    } else {
+      info.immutable_object_buffers =
+          common_immutable | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) |
+          (1u << SM50_BINDING_INDEX_TESSELLATION_TEMPLATES);
+      info.immutable_mesh_buffers =
+          common_immutable | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) | (1u << SM50_BINDING_INDEX_VIEWPORTS) |
+          (1u << SM50_BINDING_INDEX_RASTER_SCALE) | (1u << SM50_BINDING_INDEX_TESSELLATION_TEMPLATES);
+    }
 
     // Metal takes no alpha-to-coverage with an integer target 0, and takes it from the color the fragment function
     // returns, which a target 0 the pixel shader blends itself (ShaderBlend) has blended: the pixel shader makes the
@@ -1475,19 +1532,18 @@ public:
     depth_bias = pDesc->RasterizerState.DepthBias;
     scole_scale = pDesc->RasterizerState.SlopeScaledDepthBias;
     depth_bias_clamp = pDesc->RasterizerState.DepthBiasClamp;
-    unbiased = !pDesc->GS.BytecodeLength && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
-                                             pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
     winding = pDesc->RasterizerState.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
-    forced_sample_count = pDesc->RasterizerState.ForcedSampleCount
-                              ? RasterSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount)
-                              : 0;
+    forced_sample_count = !pDesc->RasterizerState.ForcedSampleCount ? 0
+                          : forced && !rtv_mask && !dsv_mask
+                              ? 1
+                              : RasterSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount);
   }
 
   // AS and MS make a mesh shader pipeline: the amplification shader, if any, is Metal's object stage, the mesh shader
   // its mesh stage
   virtual HRESULT
   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS,
-             const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2) {
+             const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2, const D3D12_VIEW_INSTANCING_DESC *views) {
     const auto &rasterizer = pDesc->RasterizerState;
     if ((rasterizer.FillMode != D3D12_FILL_MODE_SOLID && rasterizer.FillMode != D3D12_FILL_MODE_WIREFRAME) ||
         rasterizer.CullMode < D3D12_CULL_MODE_NONE || rasterizer.CullMode > D3D12_CULL_MODE_BACK)
@@ -1516,7 +1572,8 @@ public:
     if (rasterizer.ForcedSampleCount != 0 && rasterizer.ForcedSampleCount != 1 && rasterizer.ForcedSampleCount != 4 &&
         rasterizer.ForcedSampleCount != 8 && rasterizer.ForcedSampleCount != 16)
       return E_INVALIDARG;
-    if (rasterizer.ForcedSampleCount > 1 && !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
+    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), pDesc, MS) &&
+        !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
       return E_INVALIDARG;
     if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
       D3D12_FEATURE_DATA_D3D12_OPTIONS support{};
@@ -1527,6 +1584,19 @@ public:
           support.ConservativeRasterizationTier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED ||
           rasterizer.FillMode != D3D12_FILL_MODE_SOLID)
         return E_INVALIDARG;
+    }
+    // D3D12_VIEW_INSTANCING_DESC: at most D3D12_MAX_VIEW_INSTANCE_COUNT views, each with a location, and no flag but
+    // masking. none, or a count of 0, is one view, 0, at no location (D3D12 View Instancing)
+    if (views && views->ViewInstanceCount) {
+      if (views->ViewInstanceCount > D3D12_MAX_VIEW_INSTANCE_COUNT || !views->pViewInstanceLocations ||
+          (views->Flags & ~D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING))
+        return FAIL(E_INVALIDARG);
+      view_count = views->ViewInstanceCount;
+      view_masking = views->Flags & D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING;
+      for (uint32_t i = 0; i < view_count; i++) {
+        auto &location = views->pViewInstanceLocations[i];
+        view_instances[i] = {i, location.RenderTargetArrayIndex, location.ViewportArrayIndex, 0};
+      }
     }
     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     stream_output = pDesc->StreamOutput.NumEntries;
@@ -1544,10 +1614,6 @@ public:
     // stream output runs through the geometry pipeline, with or without a geometry shader; after a tessellator the
     // geometry shader runs in the tessellation pipeline's mesh stage
     geometry_shader = !tessellation && (pDesc->GS.pShaderBytecode || stream_output);
-    if (tessellation && stream_output) {
-      ERR("CreatePipelineState: stream output of a tessellated draw is not implemented yet");
-      return E_NOTIMPL;
-    }
     if (tessellation != !!pDesc->DS.pShaderBytecode)
       return FAIL(E_INVALIDARG);
 
@@ -1562,7 +1628,7 @@ public:
     WMT::Reference<WMT::Error> err;
 
     SM50_SHADER_COMMON_DATA common;
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out);
+    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
     common.simd_width = device_->GetSIMDWidth();
@@ -1605,6 +1671,13 @@ public:
       return hr;
     if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->GS, &shader_gs, &ref_gs)))
       return hr;
+    // points and lines take no depth bias (D3D11.3 15.10): those of the last stage that makes primitives. the topology
+    // type's point, line and triangle are D3D_PRIMITIVE's
+    uint32_t made = pDesc->GS.pShaderBytecode ? ref_gs.OutputPrimitive
+                    : tessellation             ? ref_hs.OutputPrimitive
+                    : mesh_shader              ? ref_ms.OutputPrimitive
+                                               : uint32_t(pDesc->PrimitiveTopologyType);
+    unbiased = made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE;
     // a geometry shader of points, lines or triangles takes what the stage before it makes: the primitives of the
     // topology type, with their adjacency or without, or the tessellator's, which have none. Direct3D 12 refuses
     // another input (vkd3d-proton's test_gs_topology_mismatch, which runs on Windows)
@@ -1624,8 +1697,8 @@ public:
         return FAIL(E_INVALIDARG);
     }
     gs_instances = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.InstanceCount : 1;
-    // the stage before stream output and the rasterizer: the geometry shader, or the vertex shader
-    auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : pDesc->VS;
+    // the stage before stream output and the rasterizer: the geometry shader, or the domain or vertex shader
+    auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : tessellation ? pDesc->DS : pDesc->VS;
     std::vector<SM50_STREAM_OUTPUT_ELEMENT2> so_elements;
     SM50_SHADER_STREAM_OUTPUT_DATA so_data{};
     if (stream_output) {
@@ -1656,7 +1729,11 @@ public:
     // conservative rasterization dilates a vertex shader's triangles in the mesh stage, which passes them on
     // (D3D12_CONSERVATIVE_RASTERIZATION_TIER_1); it does not apply to points and lines (D3D11.3 15.17)
     bool requested = pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
-    conservative = requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    // a target-independent rasterizer (TargetIndependent) is the conservative hull of one raster sample, whose pixels
+    // the pixel shader tests the forced samples of (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+    forced = TargetIndependent(device_->GetMTLDevice(), pDesc, MS);
+    conservative =
+        forced || (requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
     // a geometry shader's triangles are grown where it emits them, when they fit a mesh; a domain shader's
     // triangles in pieces of their workloads, when one of its triangles fits one; after a mesh shader, or where they
     // do not fit, those triangles rasterize as usual for now
@@ -1714,17 +1791,53 @@ public:
                              VertexShaderVaryings(pDesc->VS) + ref_vs.ClipDistances + ref_vs.CullDistances <= 124
                          ? ref_vs.CullDistances
                          : 0;
-    // and passes lines on as quadrilaterals (D3D11.3 15.14.1, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
-    bool quad_lines =
-        plain && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && pDesc->RasterizerState.MultisampleEnable;
+    // and passes lines on as quadrilaterals (D3D11.3 15.14.1, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA) on a target of more
+    // than one sample: the rasterizer description's remarks give the line flags to multisampled targets, so a single
+    // sample's lines are aliased
+    bool multisampled_lines = pDesc->RasterizerState.MultisampleEnable &&
+                              (pDesc->SampleDesc.Count > 1 || pDesc->RasterizerState.ForcedSampleCount > 1);
+    bool quad_lines = plain && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && multisampled_lines;
+    // and aliased lines and wireframe triangles' edges as quadrilaterals whose pixels the pixel shader tests by the
+    // diamond rule (D3D11.3 3.4.3, 15.13, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines)
+    // a geometry shader's emitted lines and wireframe triangles too, where they fit its mesh, not after a tessellator
+    bool geometry = !mesh_shader && !tessellation && pDesc->GS.pShaderBytecode && !stream_output;
+    auto emits = [&](microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY topology) {
+      return geometry && ref_gs.GeometryShader.OutputTopology == uint32_t(topology);
+    };
+    bool wireframe = pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_WIREFRAME;
+    // whose pixel shader tests the rule and writes the depth: one that forces early tests keeps Metal's lines
+    diamond_lines = pDesc->PS.pShaderBytecode && !ref_ps.PixelShader.EarlyTests && !conservative &&
+                    (plain ? (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && !quad_lines) ||
+                                 (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && wireframe)
+                           : ref_gs.GeometryShader.DiamondFits &&
+                                 ((emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP) && !multisampled_lines) ||
+                                  (emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) && wireframe)));
+    // and triangles drawn without a depth stencil view with their depth bias, which Metal adds only to a depth attachment,
+    // where the pixel shader reads z (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
+    biased_triangles = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.PositionDepth && !conservative &&
+                       pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && !wireframe &&
+                       (pDesc->RasterizerState.DepthBias || pDesc->RasterizerState.SlopeScaledDepthBias != 0) &&
+                       (plain ? pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+                              : ref_gs.GeometryShader.ConservativeFits && emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP));
+    depth_bias_unit = DepthBiasUnit(pDesc->DSVFormat);
+    bias_units = pDesc->RasterizerState.DepthBias, bias_clamp = pDesc->RasterizerState.DepthBiasClamp,
+    bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;
     bool pass_through = plain && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
                         ((ref_vs.CullDistances && !culls) || (stream_output && so_data.rasterized_stream == 0) || quad_lines ||
-                         conservative);
+                         diamond_lines || biased_triangles || conservative);
     geometry_shader |= pass_through;
     // a mesh stage that runs a shader of the pipeline's reads its root arguments; the vertex shader's primitives passed
     // on alone read none (mesh_only below runs the vertex shader there too)
     mesh_reads_root_arguments = mesh_shader || tessellation || pDesc->GS.pShaderBytecode;
     mesh_instances = bool(pDesc->GS.pShaderBytecode) ? gs_instances : pass_through;
+    // as the geometry stage's arguments have them (GeometryArguments): its invocations share mesh threadgroups where
+    // the pipeline rasterizes what it emits as it is
+    gs_mesh_invocations = bool(pDesc->GS.pShaderBytecode) && !tessellation
+                              ? SM50GeometryMeshInvocations(
+                                    ref_gs.GeometryShader.MeshInvocations, conservative || diamond_lines || biased_triangles,
+                                    stream_output
+                                )
+                              : 1;
     adjacency = plain && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE ||
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
@@ -1739,16 +1852,20 @@ public:
       auto value = getenv("MULLION_CONSERVATIVE_HULL");
       return !value || strcmp(value, "0");
     }();
-    conservative_hull = hull_allowed && conservative && pass_through && pDesc->SampleDesc.Count <= 1 &&
-                        pDesc->RasterizerState.ForcedSampleCount <= 1 &&
-                        !(pDesc->PS.pShaderBytecode && ref_ps.PixelShader.VertexValues);
+    // a forced rasterizer's point is its square's hull, whatever the setting: each of its vertices the point's own
+    bool point = pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    conservative_hull = (forced && point) ||
+                        (hull_allowed && conservative && pass_through && pDesc->SampleDesc.Count <= 1 &&
+                         (forced || pDesc->RasterizerState.ForcedSampleCount <= 1) &&
+                         !(pDesc->PS.pShaderBytecode && ref_ps.PixelShader.VertexValues));
     // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
     // where Metal would cut the primitive and run a pixel on the cut once for each piece. a geometry shader after
     // tessellation still clips in Metal, and so does a conservative rasterizer's grown triangle, whose varyings are
-    // linear in the window
+    // linear in the window, and a diamond line clipped in the mesh stage. a forced rasterizer's shader clips the forced
+    // samples
     uint32_t clips = pDesc->PS.pShaderBytecode && !mesh_shader && !(tessellation && pDesc->GS.pShaderBytecode) &&
-                             !conservative &&
-                             (ref_ps.UAVSlotMask || ref_ps.PixelShader.HasCoverageInput)
+                             (forced || (!conservative && !diamond_lines &&
+                                         (ref_ps.UAVSlotMask || ref_ps.PixelShader.HasCoverageInput)))
                          ? (pDesc->GS.pShaderBytecode ? ref_gs : tessellation ? ref_ds : ref_vs).ClipDistances
                          : 0;
     // what the stage before the rasterizer takes of it
@@ -1824,6 +1941,26 @@ public:
     }
     const bool packed = std::any_of(std::begin(varying_layout.vectors), std::end(varying_layout.vectors),
                                     [](const auto &groups) { return groups[0] || groups[1]; });
+    // a plain pipeline's vertex shader converts on a compile thread while this one converts the pixel shader, and is
+    // taken below (Wait converts it here when no compile thread has begun it). it reads these locals: on any return
+    // before that, the guard drops or finishes it first
+    WMT::Reference<WMT::Function> vs_func;
+    varying_layout.next = &clip_data;
+    data_ia_layout.next = project_varyings ? static_cast<void *>(&varying_layout) : &clip_data;
+    struct VertexConversion {
+      std::shared_ptr<DeferredPipeline> job;
+      ~VertexConversion() {
+        if (job)
+          job->Cancel();
+      }
+    } vs_conversion;
+    if (vs_has_position && !mesh_shader && !geometry_shader && !tessellation && pDesc->PS.pShaderBytecode && DeferredPipeline::Enabled()) {
+      vs_conversion.job = std::make_shared<DeferredPipeline>([&] {
+        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+        vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
+      });
+      DeferredPipeline::Queue(vs_conversion.job);
+    }
     if (pDesc->PS.pShaderBytecode) {
       auto sha1 = ShaderDigest(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
 
@@ -1855,9 +1992,13 @@ public:
       data_ps.late_tests = false;
       data_ps.conservative = conservative;
       data_ps.conservative_hull = conservative_hull;
+      data_ps.forced_samples = forced ? pDesc->RasterizerState.ForcedSampleCount : 0;
       data_ps.quad_lines = quad_lines && ref_ps.PixelShader.Barycentrics;
-      data_ps.patch_varying = false;
+      data_ps.diamond_lines = diamond_lines;
+      data_ps.depth_bias = biased_triangles;
       data_ps.coarse_shading = false;
+      // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
+      data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
       // the primitive's shading rate, from the stage before the rasterizer: a domain or mesh shader has none
       data_ps.shading_rate_varying = bool(pDesc->GS.pShaderBytecode)      ? ref_gs.ShadingRateOutput
                                      : tessellation || mesh_shader ? 0
@@ -1879,15 +2020,13 @@ public:
           [this, code = device_->KeepShader(pDesc->PS),
            signature = Com<MTLD3D12RootSignature, false>(static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)),
            data_ps, common, varying_layout, packed,
-           ps_name](bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare,
-                    bool patch) mutable {
+           ps_name](bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare) mutable {
             D3D12_SHADER_BYTECODE bytecode{code->data(), code->size()};
             SM50Shader shader;
             auto data = data_ps;
             data.pipeline_statistics = statistics;
             data.late_tests = late;
             data.coarse_shading = coarse;
-            data.patch_varying = patch;
             // Metal refuses a pipeline whose shader outputs depth without a depth format: the shader's depth is kept
             // only for a variant that has one (RenderTargets), and a draw without a depth stencil view goes without
             data.disable_depth_output = bare || (data.disable_depth_output && !depth);
@@ -1901,7 +2040,7 @@ public:
             auto arguments = RootSignature(rootsig, signature.ptr(), &data);
             auto name =
                 ps_name + "_" +
-                std::to_string(blends | statistics << 8 | late << 9 | coarse << 10 | depth << 11 | bare << 12 | patch << 13);
+                std::to_string(blends | statistics << 8 | late << 9 | coarse << 10 | depth << 11 | bare << 12);
             return CompileFunction(device_, this, signature.ptr(), std::span(&bytecode, 1), arguments, name.c_str(),
                                    [&](auto args, auto name, auto bitcode, auto error) {
                                      sm50_shader_t initialized;
@@ -1946,13 +2085,15 @@ public:
       in->clip_distance_varyings = clips;
       in->cull_distance_varyings = culls;
       in->quad_lines = quad_lines;
+      in->diamond_lines = diamond_lines;
+      in->depth_bias = biased_triangles;
       in->barycentrics = ps_func && ref_ps.PixelShader.Barycentrics;
       in->strip_cut = pDesc->IBStripCutValue;
       in->primitive = pDesc->PrimitiveTopologyType;
       in->pass_through = pass_through;
       in->conservative = conservative;
       in->conservative_hull = conservative_hull;
-      in->conservative_inner = ps_func && ref_ps.PixelShader.InnerCoverage;
+      in->conservative_inner = ps_func && (forced || ref_ps.PixelShader.InnerCoverage);
       in->flat_inputs = ps_func ? ref_ps.PixelShader.FlatInputs : 0;
       in->noperspective_inputs = ps_func ? ref_ps.PixelShader.NoPerspectiveInputs : 0;
       WMT::InitializeMeshRenderPipelineInfo(in->info);
@@ -1997,8 +2138,24 @@ public:
       mesh_info.mesh_function = ms_func.handle;
       mesh_info.fragment_function = ps_func.handle;
       mesh_info.rasterization_enabled = true;
-      // the most a payload may be (D3D12 mesh shader specification, "Amplification shader output payload")
-      mesh_info.payload_memory_length = 16384;
+      uint64_t ms_threads = uint64_t(ref_ms.ThreadgroupSize[0]) * ref_ms.ThreadgroupSize[1] * ref_ms.ThreadgroupSize[2];
+      mesh_info.mesh_tgsize_is_multiple_of_sgwidth = ms_threads > 0 && (ms_threads % device_->GetSIMDWidth()) == 0;
+      if (AS.pShaderBytecode) {
+        uint64_t as_threads = uint64_t(ref_as.ThreadgroupSize[0]) * ref_as.ThreadgroupSize[1] * ref_as.ThreadgroupSize[2];
+        mesh_info.object_tgsize_is_multiple_of_sgwidth = as_threads > 0 && (as_threads % device_->GetSIMDWidth()) == 0;
+      }
+      // the payload the object function declares (dxil_converter's InputPayload): Apple7 and Apple8 count it for
+      // every object threadgroup against a draw's 4 GB of mesh memory, so the 16 KB a payload may be at most (D3D12
+      // mesh shader specification, "Amplification shader output payload") would leave a grid of 2^18 groups no room
+      // in whole 16 bytes: a draw of 65535 x 17 groups that rasterizes, with 12, drops a quarter of them without an
+      // error, with 16 runs them all (a plain Metal probe with payloadMemoryLength set, M1 Pro)
+      // other GPUs (Apple9 and later, whose draw has no such limit) keep the 16 KB a payload may be at most
+      if (device_->mesh_bytes_per_draw == -1ull)
+        mesh_info.payload_memory_length = as_func ? 16384 : 0;
+      else
+        mesh_info.payload_memory_length = AS.pShaderBytecode ? (std::max(ref_as.MeshPayloadSize, 4u) + 15) & ~15u
+                                          : conservative     ? 16
+                                                             : 0;
       // DispatchMesh splits a grid by what the pipeline itself says one may have
       if (DeferredPipeline::Enabled()) {
         // Metal's compile of it on a compile thread, with its functions, as a plain pipeline's below
@@ -2009,7 +2166,7 @@ public:
           else
             self->mesh_grid_limit = self->pso.maxTotalThreadgroupsPerMeshGrid();
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       } else if (!(pso = CreatePipeline(mesh_info, err))) {
         ERR("Failed to create mesh shader PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({AS, MS, pDesc->PS});
@@ -2056,7 +2213,7 @@ public:
       static const bool mesh_only_lists = env::getEnvVar("MULLION_D3D12_CULL_MESH_ONLY") != "0";
       mesh_only = mesh_only_lists && pass_through && !bool(pDesc->GS.pShaderBytecode) && ref_vs.CullDistances &&
                   pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && !stream_output &&
-                  !conservative && !quad_lines;
+                  !conservative && !quad_lines && !diamond_lines && !biased_triangles;
       mesh_reads_root_arguments |= mesh_only;
       if (!patches && !variant(pso, false, false, mesh_only))
         return hr;
@@ -2072,7 +2229,7 @@ public:
           for (auto &job : jobs)
             job();
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       }
     } else if (!tessellation) {
       if (!vs_has_position) {
@@ -2084,8 +2241,12 @@ public:
       }
       varying_layout.next = &clip_data;
       data_ia_layout.next = project_varyings ? static_cast<void *>(&varying_layout) : &clip_data;
-      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-      auto vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
+      if (vs_conversion.job) {
+        vs_conversion.job->Wait();
+      } else {
+        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+        vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
+      }
       if (!vs_func)
         return FAIL(E_INVALIDARG);
       info.vertex_function = vs_func.handle;
@@ -2101,7 +2262,7 @@ public:
           if (!(self->pso = self->CreatePipeline(info, error)))
             ERR("Failed to create PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       } else if (!(pso = CreatePipeline(info, err))) {
         ERR("Failed to create PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->PS});
@@ -2120,8 +2281,14 @@ public:
       pso_tess.noperspective_inputs = pixel_shader ? ref_ps.PixelShader.NoPerspectiveInputs : 0;
       pso_tess.barycentrics = conservative && pixel_shader && ref_ps.PixelShader.Barycentrics;
       pso_tess.next = &clip_data;
-      mesh_info.fragment_function = ps_func.handle;
-      mesh_info.rasterization_enabled = true;
+      // stream output's arguments reach the hull stage as well as the domain stage
+      if (stream_output) {
+        so_data.next = &clip_data;
+        pso_tess.next = &so_data;
+      }
+      bool rasterized = !stream_output || so_data.rasterized_stream != ~0u;
+      mesh_info.fragment_function = rasterized ? ps_func.handle : obj_handle_t{};
+      mesh_info.rasterization_enabled = rasterized;
       // the vertex and hull stages run 32 threads per object threadgroup, the domain stage 32 per mesh threadgroup
       mesh_info.mesh_tgsize_is_multiple_of_sgwidth = true;
       mesh_info.object_tgsize_is_multiple_of_sgwidth = true;
@@ -2133,36 +2300,37 @@ public:
       auto partitioning = microsoft::D3D11_SB_TESSELLATOR_PARTITIONING(ref_hs.Tessellator.Partition);
       auto domain = microsoft::D3D11_SB_TESSELLATOR_DOMAIN(ref_hs.Tessellator.Domain);
       auto factor = dxbc::get_final_factor(ref_hs.Tessellator.MaxFactor, partitioning, pso_tess.max_potential_tess_factor).second;
-      bool geometry = bool(pDesc->GS.pShaderBytecode);
-      tessellation_parts = dxbc::tessellation_grids(
-                               dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch),
-                               geometry ? dxbc::get_max_workload_vertices(factor, domain)
-                                        : dxbc::tessellation_pieces(
-                                              factor, domain,
-                                              microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(ref_hs.Tessellator.OutputPrimitive),
-                                              pso_tess.mesh_vertex_size, pso_tess.conservative
-                                          ).count,
-                               geometry ? ref_gs.GeometryShader.InstanceCount : 1, pso_tess.max_mesh_threadgroups
-      ).parts;
+      // stream output runs the domain shader in a geometry shader's function as well (dxbc::tessellation_geometry)
+      bool geometry = pDesc->GS.pShaderBytecode || stream_output;
+      uint32_t geometry_instances = pDesc->GS.pShaderBytecode ? ref_gs.GeometryShader.InstanceCount : 1;
+      // the tessellation templates its draws read, made now rather than at the first draw
+      device_->GetTessellationTemplates();
+      // stream output's group and the primitives before it (tessellation_payload_type)
+      uint32_t payload = std::min(16384u, (std::max(ref_hs.MeshPayloadSize, 16u) + (stream_output ? 36u : 0u) + 15) & ~15u);
+      auto pieces = geometry ? dxbc::get_max_workload_vertices(factor, domain)
+                             : dxbc::tessellation_pieces(
+                                   factor, domain,
+                                   microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(ref_hs.Tessellator.OutputPrimitive),
+                                   pso_tess.mesh_vertex_size, pso_tess.conservative
+                               ).count;
+      auto grids = dxbc::tessellation_grids(
+          dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch),
+          pieces, geometry_instances, pso_tess.max_mesh_threadgroups
+      );
+      if (stream_output) {
+        so_workloads = dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch);
+        so_invocations = !pDesc->GS.pShaderBytecode || ref_gs.GeometryShader.FixedEmits ? 0 : pieces * geometry_instances;
+      }
+      tessellation_parts = grids.parts;
+      // the mesh output counts in a draw's budget as the payload does: 64 patches of factor 64 in 40 instances, 65
+      // mesh threadgroups each, drew 2505 of the 2560 and no error (d3d12_tessellation_mesh_output, M1 Pro)
+      tessellation_object_bytes = uint32_t(std::min<uint64_t>(
+          payload + uint64_t(grids.workloads) * pieces * grids.instances * dxbc::mesh_size_limit, UINT32_MAX
+      ));
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_ds, rootsig_gs;
       root_signature(rootsig_gs, &pso_tess);
       rootsig_gs.type = SM50_SHADER_ROOT_SIGNATURE2;
       auto args_ds = root_signature(rootsig_ds, &rootsig_gs);
-      auto ds_func = CompileFunction(
-          device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
-          std::array{pDesc->HS, pDesc->DS, pDesc->GS}, args_ds, "ds_main",
-          [&](auto args, auto name, auto bitcode, auto error) {
-            sm50_shader_t hs, ds;
-            return shader_hs.Get(pDesc->HS, hs, error) && shader_ds.Get(pDesc->DS, ds, error) &&
-                           shader_gs.Get(pDesc->GS, pso_tess.geometry, error)
-                       ? SM50CompileTessellationPipelineDomain(hs, ds, args, name, bitcode, error)
-                       : int(SM50_COMPILE_FAILED);
-          }
-      );
-      if (!ds_func)
-        return FAIL(E_INVALIDARG);
-      mesh_info.mesh_function = ds_func.handle;
-
       // the object stage fetches indices itself, through the index buffer view each draw binds
       data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_VIEW;
       data_ia_layout.next = &pso_tess;
@@ -2170,130 +2338,59 @@ public:
       root_signature(rootsig_vs, &data_ia_layout);
       rootsig_vs.type = SM50_SHADER_ROOT_SIGNATURE2;
       auto args_hs = root_signature(rootsig_hs, &rootsig_vs);
-      auto vshs_func = CompileFunction(
-          device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
-          std::array{pDesc->VS, pDesc->HS, pDesc->GS}, args_hs, "vshs_main",
-          [&](auto args, auto name, auto bitcode, auto error) {
-            sm50_shader_t vs, hs;
-            return shader_vs.Get(pDesc->VS, vs, error) && shader_hs.Get(pDesc->HS, hs, error) &&
-                           shader_gs.Get(pDesc->GS, pso_tess.geometry, error)
-                       ? SM50CompileTessellationPipelineHull(vs, hs, args, name, bitcode, error)
-                       : int(SM50_COMPILE_FAILED);
-          }
-      );
-      if (!vshs_func)
-        return FAIL(E_INVALIDARG);
-      mesh_info.object_function = vshs_func.handle;
-      // Metal's tessellator, where it tessellates as Direct3D does: a triangle or quad domain to triangles,
-      // partitioned to whole factors, which pow2 is once its hull shader rounds them (D3D11.3 11.7.7.1). Metal 4's
-      // encoders have none. the hull kernel runs before its pass, so its stages write no UAVs; a geometry shader,
-      // conservative rasterization, clip distances the pixel shader tests and cull distances, which a vertex
-      // function has none of, keep the mesh pipeline, which also takes the indirect draws and those under pipeline
-      // statistics. with Metal 4 the tessellator is the compute tessellator, exact for every partitioning, whose
-      // draw's primitives are its triangles: a pixel shader that reads SV_PrimitiveID takes the patch from a varying
-      auto output = ref_hs.Tessellator.OutputPrimitive;
-      bool compute = device_->UsesMetal4();
-      // with Metal 4, a pipeline whose depth bounds the pixel shader tests keeps the mesh pipeline too: after a native
-      // draw that wrote depth, the mesh draw that follows it finds the samples in the bounds again, in a compute pass,
-      // which would end the native draw's pass before its record says that the mesh draw follows (both drew)
-      bool native = !(compute && depth_bounds_emulated) && !geometry && !conservative && !clips &&
-                    !ref_ds.CullDistances && !ref_vs.UAVSlotMask && !ref_hs.UAVSlotMask &&
-                    (domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_TRI ||
-                     domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD) &&
-                    (compute || partitioning == microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_INTEGER ||
-                     partitioning == microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_POW2) &&
-                    (output == MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW || output == MTL_TESSELLATOR_TRIANGLE_CCW);
-      bool patch_varying = native && compute && pixel_shader && ref_ps.PixelShader.PrimitiveID;
-      // the tessellator's functions and what its two Metal pipelines are made of; the pipelines themselves are made
-      // with the mesh pipeline, below
-      decltype(ds_func) patch_func{}, hull_func{};
-      WMT::Reference<WMT::Function> patch_ps;
-      WMTComputePipelineInfo hull_info;
-      if (native) {
-        pso_tess.native = true;
-        pso_tess.compute = compute;
-        patch_func = CompileFunction(
+      // the mesh and object functions, of stream output's counting pass (`counting`) or of the draw
+      auto functions = [&](bool counting) -> std::optional<std::pair<WMT::Reference<WMT::Function>, WMT::Reference<WMT::Function>>> {
+        so_data.counting = counting;
+        auto ds_func = CompileFunction(
             device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
-            std::array{pDesc->HS, pDesc->DS}, args_ds, "ds_patch",
+            std::array{pDesc->HS, pDesc->DS, pDesc->GS}, args_ds, "ds_main",
             [&](auto args, auto name, auto bitcode, auto error) {
               sm50_shader_t hs, ds;
-              return shader_hs.Get(pDesc->HS, hs, error) && shader_ds.Get(pDesc->DS, ds, error)
+              return shader_hs.Get(pDesc->HS, hs, error) && shader_ds.Get(pDesc->DS, ds, error) &&
+                             shader_gs.Get(pDesc->GS, pso_tess.geometry, error)
                          ? SM50CompileTessellationPipelineDomain(hs, ds, args, name, bitcode, error)
                          : int(SM50_COMPILE_FAILED);
             }
         );
-        hull_func = CompileFunction(
-            device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
-            std::array{pDesc->VS, pDesc->HS}, args_hs, "hull_patch",
-            [&](auto args, auto name, auto bitcode, auto error) {
-              sm50_shader_t vs, hs;
-              return shader_vs.Get(pDesc->VS, vs, error) && shader_hs.Get(pDesc->HS, hs, error)
-                         ? SM50CompileTessellationPipelineHull(vs, hs, args, name, bitcode, error)
-                         : int(SM50_COMPILE_FAILED);
-            }
-        );
-        pso_tess.native = pso_tess.compute = false;
-        if (!patch_func || !hull_func)
+        auto vshs_func = ds_func ? CompileFunction(
+                                       device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
+                                       std::array{pDesc->VS, pDesc->HS, pDesc->GS}, args_hs, "vshs_main",
+                                       [&](auto args, auto name, auto bitcode, auto error) {
+                                         sm50_shader_t vs, hs;
+                                         return shader_vs.Get(pDesc->VS, vs, error) && shader_hs.Get(pDesc->HS, hs, error) &&
+                                                        shader_gs.Get(pDesc->GS, pso_tess.geometry, error)
+                                                    ? SM50CompileTessellationPipelineHull(vs, hs, args, name, bitcode, error)
+                                                    : int(SM50_COMPILE_FAILED);
+                                       }
+                                   )
+                                 : WMT::Reference<WMT::Function>{};
+        if (!vshs_func)
+          return {};
+        return std::pair{std::move(ds_func), std::move(vshs_func)};
+      };
+      auto drawn = functions(false);
+      if (!drawn)
+        return FAIL(E_INVALIDARG);
+      mesh_info.mesh_function = drawn->first.handle;
+      mesh_info.object_function = drawn->second.handle;
+      // stream output's counting pass draws nothing
+      auto counting_info = mesh_info;
+      decltype(drawn) counted;
+      if (stream_output) {
+        counted = functions(true);
+        if (!counted)
           return FAIL(E_INVALIDARG);
-        WMT::InitializeComputePipelineInfo(hull_info);
-        hull_info.compute_function = hull_func.handle;
-        hull_info.tgsize_is_multiple_of_sgwidth = true;
-        bool dual = false;
-        SM50_SHADER_BLEND blends[8] = {};
-        if (FAILED(InitializePSO(pDesc, info, dual, blends)))
-          return E_FAIL;
-        info.vertex_function = patch_func.handle;
-        info.fragment_function = ps_func.handle;
-        if (patch_varying) {
-          if (!(patch_ps = pixel_shader_(false, false, false, blend_mask_, false, false, true)))
-            return FAIL(E_INVALIDARG);
-          info.fragment_function = patch_ps;
-        }
-        info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
-        if (!compute) {
-          info.tessellation_partition_mode = WMTTessellationPartitionModeInteger;
-          info.tessellation_factor_step = WMTTessellationFactorStepFunctionPerPatchAndPerInstance;
-          // Metal turns its triangles the other way round the domain's points from Direct3D's: the reference's
-          // clockwise triangles are Metal's counterclockwise ones (d3d12_tessellator, culling back faces)
-          info.tessellation_output_winding_order =
-              output == MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW ? WMTWindingCounterClockwise : WMTWindingClockwise;
-          info.max_tessellation_factor = D3D12_TESSELLATOR_MAX_TESSELLATION_FACTOR;
-        }
-        bool quad = domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD;
-        patch_factor_size = compute ? sizeof(float) * (quad ? 6 : 4) : quad ? 12 : 8;
-        patch_group_size = ref_hs.Tessellator.PatchGroupSize;
-        // the compute tessellator's TessellationDraw kind: domain, partitioning (the library's order), winding
-        compute_tessellation = compute;
-        tessellation_factor = factor;
-        tessellation_kind = quad | (partitioning - microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_INTEGER) << 1 |
-                            (output == MTL_TESSELLATOR_TRIANGLE_CCW) << 3;
+        counting_info.mesh_function = counted->first.handle;
+        counting_info.object_function = counted->second.handle;
+        counting_info.fragment_function = {};
+        counting_info.rasterization_enabled = false;
       }
-      // the mesh pipeline, then the tessellator's hull kernel and patch pipeline. a tessellator whose kernel or
-      // pipeline Metal does not make leaves `hull` null, and its draws take the mesh pipeline
-      auto make = [self = this, mesh_info, info, hull_info, native, patch_varying, vshs_func, ds_func, ps_func,
-                   patch_func, hull_func, patch_ps](WMT::Reference<WMT::Error> &error) mutable {
+      // every tessellated draw takes the mesh pipeline: its object stage runs the vertex and hull shaders, its mesh
+      // stage tessellates and runs the domain shader
+      auto make = [self = this, mesh_info, counting_info, drawn, counted](WMT::Reference<WMT::Error> &error) mutable {
         if (!(self->pso = self->CreatePipeline(mesh_info, error)))
           return false;
-        if (!native)
-          return true;
-        WMT::Reference<WMT::Error> failed;
-        auto kernel = self->device_->Archived(hull_info, failed, [&](auto &info, auto &error) {
-          return self->device_->GetMTLDevice().newComputePipelineState(info, error);
-        }, self->library_key);
-        auto patches = kernel ? self->CreatePipeline(info, failed) : WMT::Reference<WMT::RenderPipelineState>();
-        if (!patches) {
-          ERR("Failed to create the tessellator of shaders ", self->name, ": ", failed.description().getUTF8String());
-          return true;
-        }
-        if (patch_varying) {
-          std::lock_guard<mullion::mutex> lock(self->render_targets_mutex_);
-          if (auto described = self->pipeline_descriptors_.find(patches.handle);
-              described != self->pipeline_descriptors_.end())
-            described->second.patch_varying = true;
-        }
-        self->pso_patches = std::move(patches);
-        self->hull = std::move(kernel);
-        return true;
+        return !self->stream_output || bool(self->tessellation_counting = self->CreatePipeline(counting_info, error));
       };
       if (DeferredPipeline::Enabled()) {
         // Metal's compiles on a compile thread, with their functions, as a plain pipeline's above
@@ -2302,7 +2399,7 @@ public:
           if (!make(error))
             ERR("Failed to create tessellation PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       } else if (!make(err)) {
         ERR("Failed to create tessellation PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS});
@@ -2314,8 +2411,13 @@ public:
     InitializeDSSO(pDesc, depth_stencil2);
 
     InitializeRasterizerState(pDesc);
-    if (quad_lines)
-      RasterizeAsLines(*this);
+    faces_cull = cull_mode, faces_winding = winding;
+    // nor does RSSetDepthBias reach Metal's (the mesh stage adds a wireframe triangle's)
+    if (quad_lines || diamond_lines)
+      RasterizeAsLines(*this), unbiased = true;
+    // Metal's bias reaches the pixel shader's z without a depth attachment too, where the mesh stage's is
+    if (biased_triangles)
+      depth_bias = scole_scale = depth_bias_clamp = 0, unbiased = true;
 
     if (device_->NamesPasses())
       device_->PipelineMade(name, "graphics", start);
@@ -2353,6 +2455,10 @@ public:
       WMT::RenderPipelineState Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
       WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]
   ) override {
+    // a pass may have targets this pipeline does not write, as one a pipeline of more targets began (the list's
+    // SetPipelineState): its variant names them in the pass's formats, as Metal has a pipeline name every target of
+    // its pass, and writes none of them
+    uint32_t unwritten = Mask & ~rtv_mask, unwritten_planes = DSVPlanar & ~dsv_mask;
     Mask &= rtv_mask;
     DSVPlanar &= dsv_mask;
     // a pipeline of any depth stencil format is made without one, which a pass without a view keeps
@@ -2375,7 +2481,7 @@ public:
     // depth and stencil tests
     bool late = Occluded && depth_bounds_emulated && pixel_shader;
     if (!Pipeline || (!Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
-                      (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask)))
+                      !unwritten && !unwritten_planes && (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask)))
       return Pipeline;
     std::lock_guard<mullion::mutex> lock(render_targets_mutex_);
     auto described = pipeline_descriptors_.find(Pipeline.handle);
@@ -2383,12 +2489,18 @@ public:
     if (described == pipeline_descriptors_.end())
       return Pipeline;
     auto &descriptor = described->second;
-    auto key = Mask | (DSVPlanar << D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) |
-               (uint32_t(Statistics) << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2)) |
-               (uint32_t(late) << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 3)) |
-               (uint32_t(Coarse) << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 4)) |
-               (other_encoding << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 5)) |
-               (uint64_t(any_format || other_dsv ? DSVFormat : WMTPixelFormatInvalid) << 32);
+    std::array<uint64_t, 5> key{
+        Mask | (DSVPlanar << D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) |
+        (uint32_t(Statistics) << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2)) |
+        (uint32_t(late) << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 3)) |
+        (uint32_t(Coarse) << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 4)) |
+        (other_encoding << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 5)) |
+        (unwritten_planes << (2 * D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 5)) |
+        (uint64_t(any_format || other_dsv || unwritten_planes ? DSVFormat : WMTPixelFormatInvalid) << 32)
+    };
+    for (unsigned i = 0; i < std::size(Colors); i++)
+      if (unwritten & (1u << i))
+        key[1 + i / 2] |= uint64_t(ORIGINAL_FORMAT(Colors[i])) << (32 * (i % 2));
     auto found = descriptor.variants.find(key);
     if (found != descriptor.variants.end())
       return found->second;
@@ -2407,10 +2519,8 @@ public:
                       ref_ps.PixelShader.DepthOutput;
           if (auto blends = blend_mask_ & Mask;
               pixel_shader && (Statistics || late || Coarse || blends != blend_mask_ || depth || bare)) {
-            bool patch = descriptor.patch_varying;
-            auto &ps =
-                pixel_shaders_[blends | Statistics << 8 | late << 9 | Coarse << 10 | depth << 11 | bare << 12 | patch << 13];
-            if (!ps && !(ps = pixel_shader_(Statistics, late, Coarse, blends, depth, bare, patch)))
+            auto &ps = pixel_shaders_[blends | Statistics << 8 | late << 9 | Coarse << 10 | depth << 11 | bare << 12];
+            if (!ps && !(ps = pixel_shader_(Statistics, late, Coarse, blends, depth, bare)))
               return WMT::Reference<WMT::RenderPipelineState>{};
             info.fragment_function = ps;
           }
@@ -2422,18 +2532,24 @@ public:
               info.mesh_function = descriptor.statistics_gs;
             }
           for (unsigned i = 0; i < std::size(info.colors); i++)
-            if (!(Mask & (1u << i)))
+            if (unwritten & (1u << i))
+              info.colors[i] = {.pixel_format = WMTPixelFormat(ORIGINAL_FORMAT(Colors[i]))};
+            else if (!(Mask & (1u << i)))
               info.colors[i] = {.pixel_format = WMTPixelFormatInvalid};
             else if (other_encoding & (1u << i))
               // in the channel order the pixel shader was made for
               info.colors[i].pixel_format = WMTPixelFormat(
                   (info.colors[i].pixel_format & WMTPixelFormatCustomSwizzle) | ORIGINAL_FORMAT(Colors[i])
               );
-          if (!(DSVPlanar & 1))
+          if (unwritten_planes & 1)
+            info.depth_pixel_format = DSVFormat;
+          else if (!(DSVPlanar & 1))
             info.depth_pixel_format = WMTPixelFormatInvalid;
           else if (any_format || other_dsv)
             info.depth_pixel_format = DSVFormat;
-          if (!(DSVPlanar & 2))
+          if (unwritten_planes & 2)
+            info.stencil_pixel_format = DSVFormat;
+          else if (!(DSVPlanar & 2))
             info.stencil_pixel_format = WMTPixelFormatInvalid;
           else if (any_format || other_dsv)
             info.stencil_pixel_format = DSVFormat;
@@ -2479,7 +2595,7 @@ HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     bool depth_bounds, D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const PipelineShaderCache *cached,
-    const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2
+    const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2, const D3D12_VIEW_INSTANCING_DESC *views
 ) {
   InitReturnPtr(ppPipelineState);
   if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO); FAILED(hr))
@@ -2519,34 +2635,54 @@ CreateGraphicsPipelineState(
     desc.pRootSignature = embedded.ptr();
   }
   auto pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
-  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, depth_bounds, AS, MS, depth_stencil2); FAILED(hr))
+  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, depth_bounds, AS, MS, depth_stencil2, views); FAILED(hr))
     return hr;
   PipelineStateStream stream{.desc_graphics = *pDesc, .desc_as = AS, .desc_ms = MS, .depth_bounds = depth_bounds};
   if (depth_stencil2)
     stream.depth_stencil2 = *depth_stencil2;
-  Lean(*pso.ptr(), pDevice, stream);
+  if (views)
+    stream.views = *views;
+  Lean(*pso.ptr(), pDevice, stream, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)
     pso->cached_shaders = *cached;
   pso->depth_bounds = depth_bounds && pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
   // without Metal's test the pixel shader's stands in when d3d12.emulateDepthBounds asks: it costs a pass over the
   // depth attachment for each range, and what it drops is shading an application culls, not what it draws
   pso->depth_bounds_emulated = depth_bounds && !pso->depth_bounds && pDevice->emulate_depth_bounds;
-  HRESULT hr = pso->Initialize(&desc, AS, MS, depth_stencil2);
+  HRESULT hr = pso->Initialize(&desc, AS, MS, depth_stencil2, views);
+  // a pipeline that could not be made is, with d3d12.ignoreFailedPipelines, one of nothing: its Metal pipeline is
+  // null, so its draws are dropped. what runs out of memory still fails, as a cached blob of another build did above
+  if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
+    WARN("CreateGraphicsPipelineState: the pipeline could not be made; its draws are dropped (d3d12.ignoreFailedPipelines)");
+    pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
+    pso->failed = true;
+    hr = S_OK;
+  }
   if (FAILED(hr))
     return hr;
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
 void
-Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream) {
-  if (!(pso.left_out = MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations))
+Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
+     const MTLD3D12RootSignature &signature) {
+  // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
+  // every emulation
+  pso.left_out = signature.LateSamplers ? 0 : MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations;
+  pso.archive_key = pso.library_key;
+  if (!pso.left_out)
     return;
+  Sha1HashState key;
+  key.update(pso.library_key);
+  key.update(uint32_t(pso.left_out));
+  pso.archive_key = key.final();
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
     std::vector<std::shared_ptr<const std::string>> shaders;
     std::vector<D3D12_SO_DECLARATION_ENTRY> outputs;
     std::vector<UINT> strides;
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+    std::vector<D3D12_VIEW_INSTANCE_LOCATION> locations;
     Com<MTLD3D12RootSignature, false> signature;
   };
   auto owned = std::make_shared<Owned>();
@@ -2573,17 +2709,23 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
   for (auto &element : owned->elements)
     element.SemanticName = keep(element.SemanticName, strlen(element.SemanticName) + 1);
   layout.pInputElementDescs = owned->elements.data();
+  auto &views = owned->views;
+  owned->locations.assign(views.pViewInstanceLocations, views.pViewInstanceLocations + views.ViewInstanceCount);
+  views.pViewInstanceLocations = owned->locations.data();
   pso.lean = owned;
 }
 
 std::shared_ptr<const std::string>
 MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
-  auto key = ShaderDigest(code.pShaderBytecode, code.BytecodeLength);
+  // the bytes the digest names: a stated length past the container's is the application's to refuse at creation,
+  // which may come after this, not ours to read (ShaderContainerLength)
+  auto size = ShaderContainerLength(code.pShaderBytecode, code.BytecodeLength);
+  auto key = ShaderDigest(code.pShaderBytecode, size);
   std::lock_guard<mullion::mutex> lock(kept_shaders.mutex);
   auto &kept = kept_shaders.bytes[key];
   auto shader = kept.lock();
   if (!shader)
-    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, code.BytecodeLength);
+    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, size);
   return shader;
 }
 
@@ -2599,7 +2741,7 @@ HRESULT
 PipelineStateStream::Key(Sha1Digest &key) const {
   return desc_cs.CS.pShaderBytecode ? PipelineKey(desc_cs, key)
                                   : PipelineKey(desc_graphics, key, depth_bounds, desc_as, desc_ms,
-                                                depth_stencil2 ? &*depth_stencil2 : nullptr);
+                                                depth_stencil2 ? &*depth_stencil2 : nullptr, &views);
 }
 
 HRESULT
@@ -2613,7 +2755,7 @@ PipelineStateStream::Create(
   return compute.CS.pShaderBytecode
              ? CreateComputePipelineState(device, &compute, iid, pipeline, cached)
              : CreateGraphicsPipelineState(device, &graphics, iid, pipeline, depth_bounds, desc_as, desc_ms, cached,
-                                           depth_stencil2 ? &*depth_stencil2 : nullptr);
+                                           depth_stencil2 ? &*depth_stencil2 : nullptr, &views);
 }
 
 } // namespace mullion

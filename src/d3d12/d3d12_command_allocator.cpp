@@ -475,21 +475,6 @@ HRESULT STDMETHODCALLTYPE
 MTLD3D12CommandAllocatorImpl::Reset() {
   if (encoder_last)
     return FAIL(E_FAIL);
-  // the passes' compute tessellators ran: the next passes have room for what a slot and a pass made at the most
-  auto grow = [](std::atomic<uint32_t> &most, uint32_t made, const char *what) {
-    for (auto now = most.load(); made > now;)
-      if (most.compare_exchange_weak(now, made)) {
-        Logger::info(str::format("CommandAllocator: a tessellated ", what, " ", made));
-        break;
-      }
-  };
-  for (auto pass : std::exchange(tessellation_passes_, {})) {
-    auto slot = [&](uint64_t need) { return pass->patches ? uint32_t((need + pass->patches - 1) / pass->patches) : 0; };
-    grow(device_->tessellation_slot_points, slot(pass->need_points), "patch has room for points:");
-    grow(device_->tessellation_slot_indices, slot(pass->need_indices), "patch has room for indices:");
-    grow(device_->tessellation_pass_points, pass->need_points, "pass has room for points:");
-    grow(device_->tessellation_pass_indices, pass->need_indices, "pass has room for indices:");
-  }
   // "the runtime will not allow a reset while a command list is still being executed": the lists' recording is what
   // the queues' threads still encode and the GPU still reads. Windows' drivers survive the reset and applications
   // rely on that, so the recording stays for the work the queues have, and the allocator starts again without it:
@@ -675,8 +660,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   info.support_ray_tracing = 0;
   info.type = pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
                                                                                  : WMTIndirectCommandTypeDraw;
-  info.max_vertex_buffer_binding = pCmdSig->VertexBufferBindCount;
-  info.max_fragment_buffer_binding = pCmdSig->FragmentBufferBindCount;
+  // a command that binds its own buffers binds a view instanced pipeline's view too: Metal keeps room in every command
+  // for each binding up to the last
+  uint32_t views = pPSO->view_count && !info.inherit_buffers ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
+  info.max_vertex_buffer_binding = std::max(pCmdSig->VertexBufferBindCount, views);
+  info.max_fragment_buffer_binding = std::max(pCmdSig->FragmentBufferBindCount, views);
   info.max_object_buffer_binding = 0;
   info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = 0;
@@ -735,7 +723,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   data->extras_claimed = data->extras_done = 0;
   data->draws = 0;
   data->rootsig_base = data->vertex_base = 0;
-  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_lacked = 0;
+  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_workloads = data->so_lacked = 0;
   if (draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));
@@ -1125,82 +1113,92 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::draw(
   draw.instance_count = instance_count;
 }
 
-// the pass's compute tessellation runs after its draws' hull kernels, before the pass: each patch counted, the counts
-// summed in the patches' order, each frame made. a barrier between each, as each reads what the one before wrote
 void
-MTLD3D12CommandAllocatorImpl::FinishTessellation(RenderEncoderData *Render) {
-  auto batch = std::exchange(Render->tessellation, nullptr);
-  auto [draws, draws_offset] = AllocateGPUHeap(sizeof(TessellationDraw) * batch->draws, 16);
-  auto [counts, counts_offset] = AllocateGPUHeap(sizeof(uint32_t) * 3 * (batch->patches + 1), 16);
-  auto [pass, pass_offset] = AllocateGPUHeap(sizeof(TessellationPass), 16);
-  // the arena (TessellationBatch::Room). a point is {patch, u, v} (tess_point), at a whole point from the heap's start,
-  // as the indices number them
-  uint32_t point_room = batch->Room(batch->slot_points, batch->pass_points, batch->most_points,
-                                    device_->kTessellationMostPoints),
-           index_room = batch->Room(batch->slot_indices, batch->pass_indices, batch->most_indices,
-                                    device_->kTessellationMostIndices);
-  constexpr size_t point = 3 * sizeof(uint32_t);
-  auto points = std::get<1>(AllocateGPUHeap(uint64_t(point_room + 1) * point, 16));
-  points += (point - points % point) % point;
-  auto indices = std::get<1>(AllocateGPUHeap(uint64_t(index_room) * sizeof(uint32_t), 16));
-  auto record = static_cast<TessellationDraw *>(draws);
-  for (auto draw = batch->first; draw; draw = draw->next) {
-    *record++ = draw->record;
-    // the arena is in the buffer the list records into now, which may be longer than the one the draw was recorded
-    // with and then alone covers the arena
-    draw->indexed->index_buffer = gpu_heap_buffer_;
-    draw->indexed->index_buffer_offset = indices;
-    draw->points->buffer = gpu_heap_buffer_;
+MTLD3D12CommandAllocatorImpl::SyncPlanes(const Rc<Texture> &texture, UINT first, UINT count, bool to_samples) {
+  SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
+  auto &planes = texture->planes;
+  auto format = MTLGetTexelBitsFormat(texture->pixelFormat());
+  // where Metal has half of D3D's samples, each of its samples stands for two (RasterSampleCount)
+  struct {
+    uint32_t samples, shift, first_slice;
+  } args{planes->plane_count, planes->plane_count > texture->sampleCount(), first};
+  TextureViewDescriptor samples_desc{format, WMTTextureType2DMultisampleArray, 0, 1, first, count};
+  TextureViewDescriptor planes_desc{format, WMTTextureType2DArray, 0, 1, 0, planes->arrayLength()};
+  auto samples = texture->createView(samples_desc), layers = planes->createView(planes_desc);
+  if (to_samples) {
+    auto pso = device_->GetLib().PlanesPipeline(format, texture->sampleCount());
+    if (!pso) {
+      exhausted_ = true;
+      return;
+    }
+    ctx.startRenderPass();
+    ctx.setColorAttachment(0, texture, samples, 0);
+    ctx.setRenderPSO(pso);
+    ctx.setViewport({0.0, 0.0, (double)texture->width(), (double)texture->height(), 0.0, 1.0});
+    ctx.setFragmentTexture(0, planes, layers);
+    memcpy(ctx.setFragmentBytes(kCustomBufferArgumentIndex0, sizeof(args)), &args, sizeof(args));
+    ctx.draw(WMTPrimitiveTypeTriangle, 0, 3, 0, count);
+  } else {
+    auto pso = ctx.getComputePipeline("cs_samples_to_planes");
+    if (!pso) {
+      exhausted_ = true;
+      return;
+    }
+    ctx.startComputePass();
+    ctx.setComputePSO(pso, {8, 8, 1});
+    ctx.setComputeTexture(0, texture, samples, 0);
+    ctx.setComputeTexture(1, planes, layers, 0);
+    memcpy(ctx.setComputeBytes(0, sizeof(args)), &args, sizeof(args));
+    ctx.dispatch({texture->width(), texture->height(), count * planes->plane_count});
   }
-  auto words = [](size_t offset) { return uint32_t(offset / sizeof(uint32_t)); };
-  *static_cast<TessellationPass *>(pass) = {
-      words(draws_offset), batch->draws, batch->patches, words(counts_offset), words(points), words(indices),
-      point_room, index_room, {0, 0, 0}, 0, 0, 0
-  };
-  tessellation_passes_.push_back(static_cast<const TessellationPass *>(pass));
+  ctx.endPass();
+}
 
-  // the arguments have a longer buffer since the pass's first tessellated draw (GrowArguments): its hull kernels
-  // wrote through one buffer what these kernels read through another, and these write through theirs what the
-  // pass's draws read through the ones they were recorded with. Metal 4 shows what was written through another
-  // buffer over the same memory only after a barrier that asks for it (d3d12_tessellator's largest draws): one
-  // before these kernels, and one before the pass (MTLD3D12CommandQueue)
-  bool aliased = batch->heap != obj_handle_t(gpu_heap_buffer_);
-  Render->order_aliases = aliased;
-  auto barrier = [&](bool aliases = false) {
-    auto &cmd = EncodeBeforeRender<wmtcmd_compute_memory_barrier>();
-    cmd.type = WMTComputeCommandMemoryBarrier;
-    cmd.scope = WMTBarrierScope(WMTBarrierScopeBuffers | (aliases ? WMTBarrierScopeAliases : 0));
-  };
-  auto kernel = [&](const char *name, uint32_t threads) {
-    auto pipeline = device_->GetLib().ComputePipeline(name);
+MTLD3D12CommandAllocatorImpl::StatisticsSlot
+MTLD3D12CommandAllocatorImpl::NextStatisticsSlot() {
+  auto render = static_cast<RenderEncoderData *>(encoder_current);
+  auto block = render->statistics_last;
+  bool first = false;
+  if (!block || block->used == block->capacity) {
+    uint32_t capacity = block ? std::min(block->capacity * 2, StatisticsBlock::kCapacity) : StatisticsBlock::kFirstCapacity;
+    auto size = sizeof(PipelineStatisticsResult) * capacity;
+    auto [mapped, offset] = AllocateGPUHeap(size, alignof(PipelineStatisticsResult));
+    if (records_)
+      RecordGPUHeap(mapped, size, "draw statistics", 0, size);
+    auto made = new (AllocateCPUHeap(sizeof(StatisticsBlock), alignof(StatisticsBlock)))
+        StatisticsBlock{obj_handle_t(gpu_heap_buffer_), offset, gpu_heap_buffer_address_ + offset, 0, capacity, nullptr};
+    (block ? block->next : render->statistics) = made;
+    render->statistics_last = block = made;
+    first = true;
+  }
+  auto index = block->used++;
+  auto at = sizeof(PipelineStatisticsResult) * index;
+  return {block->buffer, block->offset + at, block->address + at, first};
+}
+
+// a pass's draws' statistics counters start at zero when it runs, whether the list is run once or again: the kernels
+// are in the commands, ahead of the pass, and one barrier shows the zeros to the pass
+void
+MTLD3D12CommandAllocatorImpl::FinishStatistics(RenderEncoderData *Render) {
+  auto pipeline = device_->GetLib().ComputePipeline("zero_pipeline_statistics");
+  for (auto block = std::exchange(Render->statistics, nullptr); block; block = block->next) {
     auto &set = EncodeBeforeRender<wmtcmd_compute_setpso>();
     set.type = WMTComputeCommandSetPSO;
     set.pso = pipeline;
-    set.threadgroup_size = {threads, 1, 1};
-    for (auto [offset, index] : {std::pair{size_t(0), 0}, std::pair{pass_offset, 1}}) {
-      auto &buffer = EncodeBeforeRender<wmtcmd_compute_setbuffer>();
-      buffer.type = WMTComputeCommandSetBuffer;
-      buffer.buffer = gpu_heap_buffer_;
-      buffer.offset = offset;
-      buffer.index = index;
-    }
-  };
-  barrier(aliased);
-  kernel("tessellation_count", kTessellationThreads);
-  auto &count = EncodeBeforeRender<wmtcmd_compute_dispatch>();
-  count.type = WMTComputeCommandDispatchThreads;
-  count.size = {batch->patches, 1, 1};
-  barrier();
-  kernel("tessellation_scan", 1024);
-  auto &scan = EncodeBeforeRender<wmtcmd_compute_dispatch>();
-  scan.type = WMTComputeCommandDispatch;
-  scan.size = {1, 1, 1};
-  barrier();
-  kernel("tessellation_emit", kTessellationThreads);
-  auto &emit = EncodeBeforeRender<wmtcmd_compute_dispatch_indirect>();
-  emit.type = WMTComputeCommandDispatchIndirect;
-  emit.indirect_args_buffer = gpu_heap_buffer_;
-  emit.indirect_args_offset = pass_offset + offsetof(TessellationPass, emit_groups);
+    set.threadgroup_size = {64, 1, 1};
+    auto &buffer = EncodeBeforeRender<wmtcmd_compute_setbuffer>();
+    buffer.type = WMTComputeCommandSetBuffer;
+    buffer.buffer = block->buffer;
+    buffer.offset = block->offset;
+    buffer.index = 0;
+    auto &zero = EncodeBeforeRender<wmtcmd_compute_dispatch>();
+    zero.type = WMTComputeCommandDispatchThreads;
+    zero.size = {block->used, 1, 1};
+  }
+  Render->statistics_last = nullptr;
+  auto &barrier = EncodeBeforeRender<wmtcmd_compute_memory_barrier>();
+  barrier.type = WMTComputeCommandMemoryBarrier;
+  barrier.scope = WMTBarrierScopeBuffers;
 }
 
 }; // namespace mullion

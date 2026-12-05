@@ -30,33 +30,6 @@ DEFINE_COM_INTERFACE("9a6f6549-d4b1-45ea-8794-8503d190d3d1",
 
 namespace mullion {
 
-// the float format TemporalUpscale views motion vectors in for MetalFX's temporal scaler, or Invalid for one it takes
-// none of. a texture of another format needs Metal's format view for it (CreateMTLTextureDescriptor)
-inline WMTPixelFormat
-MotionVectorFormat(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatRG16Uint:
-  case WMTPixelFormatRG16Float:
-  case WMTPixelFormatRG16Sint:
-  case WMTPixelFormatRG16Snorm:
-  case WMTPixelFormatRG16Unorm:
-    return WMTPixelFormatRG16Float;
-  case WMTPixelFormatRG32Uint:
-  case WMTPixelFormatRG32Float:
-  case WMTPixelFormatRG32Sint:
-    return WMTPixelFormatRG32Float;
-  case WMTPixelFormatRGBA16Sint:
-  case WMTPixelFormatRGBA16Snorm:
-  case WMTPixelFormatRGBA16Uint:
-  case WMTPixelFormatRGBA16Unorm:
-  case WMTPixelFormatRGBA16Float:
-    return WMTPixelFormatRGBA16Float;
-  default:
-    break;
-  }
-  return WMTPixelFormatInvalid;
-}
-
 template <typename RESOURCE_DESC>
 void UpgradeResourceDescription(const RESOURCE_DESC *pSrc, RESOURCE_DESC &dst) {
   dst = *pSrc;
@@ -633,18 +606,6 @@ protected:
 
 #pragma region Resource Factory
 
-inline void MakeUniqueSharedName(char (&out)[54]) {
-    std::random_device rd;
-    std::mt19937_64 gen(rd());
-    std::uniform_int_distribution<uint64_t> dis;
-
-    uint64_t r1 = dis(gen);
-    uint64_t r2 = dis(gen);
-
-    std::snprintf(out, sizeof(out), "MULLION_shared_%016llx%016llx",
-                  static_cast<unsigned long long>(r1),
-                  static_cast<unsigned long long>(r2));
-}
 
 HRESULT
 CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
@@ -700,6 +661,10 @@ HRESULT WrapBuffer(
 );
 
 HRESULT ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture);
+
+// A buffer another device shared, by its legacy handle. DXGI_ERROR_NOT_FOUND says the handle names no shared buffer
+// (it may name a texture), or that shared buffers are off (env::metalVR).
+HRESULT ImportSharedBuffer(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppBuffer);
 
 HRESULT ImportSharedTextureByName(
     MTLD3D11Device *pDevice, LPCWSTR lpName, DWORD dwDesiredAccess, REFIID riid, void **ppTexture

@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 137
+#define AIRCONV_VERSION 149
 
 #ifdef __cplusplus
 #include <string>
@@ -29,10 +29,6 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_DRAW_ARGUMENTS = 4,
   SM50_BINDING_INDEX_INDIRECT_ARGUMENTS = 4,
   SM50_BINDING_INDEX_STREAM_OUTPUT0 = 5,
-  /* a native tessellation draw's patches (SM50_SHADER_PSO_TESSELLATOR_DATA's native), which its hull kernel writes and
-     its domain stage reads: SM50_TESSELLATION_HEADER bytes, the first word the groups of patches an instance has,
-     then each group's control points and patch constants. no stream output follows a native tessellator */
-  SM50_BINDING_INDEX_TESSELLATION_PATCHES = SM50_BINDING_INDEX_STREAM_OUTPUT0,
   /* For multiple stages in the same shader function */
   SM50_BINDING_INDEX_CONSTANT_BUFFER2 = 6,
   SM50_BINDING_INDEX_ARGUMENT_TABLE2 = 7,
@@ -40,12 +36,6 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_PATCH_SIZE = 8,
   /* a geometry draw's first object threadgroup and instance (uint2): not zero where a draw runs in parts */
   SM50_BINDING_INDEX_DRAW_ORIGIN = 9,
-  /* and its factors, which the hull kernel writes as Metal's MTLTriangleTessellationFactorsHalf or
-     MTLQuadTessellationFactorsHalf, a patch's after the patches before it and those of the instances before it: a
-     native draw runs in one part */
-  SM50_BINDING_INDEX_TESSELLATION_FACTORS = SM50_BINDING_INDEX_DRAW_ORIGIN,
-  /* a compute tessellator's points ({patch, u, v}, the patch counted over the draw's instances) */
-  SM50_BINDING_INDEX_TESSELLATION_POINTS = SM50_BINDING_INDEX_TESSELLATION_FACTORS,
   SM50_BINDING_INDEX_PIPELINE_STATISTICS = SM50_BINDING_INDEX_DRAW_ORIGIN + 1,
   /* each of the SM50_VIEWPORTS viewports' MinDepth and MaxDepth (float2), for a pixel shader that writes depth, then
      the blend factor (float4), for one that blends with it (SM50_SHADER_BLEND) */
@@ -66,12 +56,15 @@ enum SM50_BINDING_INDEX: uint32_t {
      combiners (SM50_SHADING_RATE), then the shading rate image's bytes, a D3D12_SHADING_RATE for each tile */
   SM50_BINDING_INDEX_SHADING_RATE = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES + 1,
   SM50_BINDING_INDEX_SHADING_RATE_IMAGE = SM50_BINDING_INDEX_SHADING_RATE + 1,
+  /* a tessellation pipeline's object and mesh stages: the device's tessellation templates (air_tessellation.metal's
+     tess_template), which every tessellated draw binds */
+  SM50_BINDING_INDEX_TESSELLATION_TEMPLATES = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1,
+  /* a view instanced pipeline's every stage (SM50_SHADER_FLAG_VIEW_INSTANCING): the draw's view, SM50_VIEW_INSTANCE */
+  SM50_BINDING_INDEX_VIEW_INSTANCE = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1,
 
   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
 };
-
-#define SM50_TESSELLATION_HEADER 16
 
 /* the viewports a primitive may choose from (D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) */
 #define SM50_VIEWPORTS 16
@@ -132,8 +125,6 @@ struct MTL_TESSELLATOR_REFLECTION {
   float MaxFactor;
   enum MTL_TESSELLATOR_OUTPUT_PRIMITIVE OutputPrimitive;
   uint32_t Domain; /* D3D11_SB_TESSELLATOR_DOMAIN */
-  /* the bytes of a group of patches in a native draw's patch buffer (SM50_BINDING_INDEX_TESSELLATION_PATCHES) */
-  uint32_t PatchGroupSize;
 };
 
 struct MTL_GEOMETRY_SHADER_PASS_THROUGH {
@@ -157,6 +148,15 @@ struct MTL_GEOMETRY_SHADER_REFLECTION {
      its maxvertexcount: stream output then knows each invocation's primitives before it runs
      (SM50_SHADER_STREAM_OUTPUT_DATA's single_pass) */
   uint32_t FixedEmits;
+  /* the invocations a mesh threadgroup of the geometry pipeline runs, one a thread, where it rasterizes what the
+     shader emits as it is (neither conservative nor streaming output): as many as fit a Metal mesh, at least one.
+     SM50GeometryMeshInvocations gives a pipeline's */
+  uint32_t MeshInvocations;
+  /* what it emits, a D3D10_SB_PRIMITIVE_TOPOLOGY (whose values D3D_PRIMITIVE_TOPOLOGY shares), and whether the
+     lines, or the triangles' edges, fit a mesh as SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines
+     quadrilaterals, four vertices and two triangles each */
+  uint32_t OutputTopology;
+  uint32_t DiamondFits;
 };
 
 struct MTL_POST_TESSELLATOR_REFLECTION {
@@ -195,6 +195,8 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t ScalarVaryingInputs;
   /* input registers using centroid interpolation (kept scalar when sample mask pulls centroids) */
   uint32_t CentroidVaryingInputs;
+  /* the shader reads SV_Position.z, which a depth bias moves (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bias) */
+  uint32_t PositionDepth;
 };
 
 struct MTL_SHADER_REFLECTION {
@@ -245,6 +247,11 @@ struct MTL_SHADER_REFLECTION {
   uint32_t MeshMaxPrimitives;
   /* a vertex or geometry shader's SV_ShadingRate: its varying, as 1 + register * 4 + component, or 0 */
   uint32_t ShadingRateOutput;
+  /* the primitives a geometry or mesh shader puts out, or the tessellator after a hull shader: D3D_PRIMITIVE's point
+     (1), line (2) or triangle (3); 0 for other stages, whose primitives are those that came in */
+  uint32_t OutputPrimitive;
+  /* a mesh or amplification shader's payload, in bytes, as its metadata declares it */
+  uint32_t MeshPayloadSize;
 };
 
 #if defined(__LP64__) || defined(_WIN64)
@@ -485,6 +492,18 @@ static inline uint64_t
 SM50StreamOutputScratch(uint64_t groups, uint32_t invocations) {
   return SM50StreamOutputZeroed(groups) + 4 * 4 * groups * invocations;
 }
+/* after a tessellator a group is a draw instance's patch group, of at most `workloads` workloads (the hull stage's
+   object threadgroup's), each of `invocations` geometry invocations (one for each primitive a workload may have and
+   each geometry instance): the zeroed part has each workload's total after the blocks', and the invocations' counts
+   follow it */
+static inline uint64_t
+SM50StreamOutputTessellationZeroed(uint64_t groups, uint32_t workloads) {
+  return SM50StreamOutputZeroed(groups) + 4 * 4 * groups * workloads;
+}
+static inline uint64_t
+SM50StreamOutputTessellationScratch(uint64_t groups, uint32_t workloads, uint32_t invocations) {
+  return SM50StreamOutputTessellationZeroed(groups, workloads) + 4 * 4 * groups * workloads * (uint64_t)invocations;
+}
 
 enum SM50_SHADER_METAL_VERSION {
   SM50_SHADER_METAL_310 = 310,
@@ -497,6 +516,10 @@ enum SM50_SHADER_METAL_VERSION {
    no 96-bit pixel format, so an R32G32B32 view is one of R32 texels, three to an element, marked by the count's top
    bit: a view has at most 2^27 elements (D3D11_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) */
 #define SM50_TEXEL_BUFFER_METADATA_RGB32 (1u << 31)
+// in the low 32 bits of a texel buffer's metadata: Metal cannot create a texture buffer view on a placement sparse
+// buffer, so the descriptor stores this bit | WMTPixelFormat in the low half and shaders load/store through the
+// buffer's raw GPU address in padding[1]
+#define SM50_TEXEL_BUFFER_METADATA_SPARSE (1u << 31)
 // a texture's or texel buffer's metadata: its texture stands for an unbound one, and what it answers is dropped. the
 // bit is above every array length, W slice and element count the metadata holds
 #define SM50_TEXTURE_METADATA_UNBOUND (1ull << 62)
@@ -541,11 +564,17 @@ enum SM50_TEXTURE_VIEW_METADATA : uint64_t {
 /* the low word of a multisample texture's metadata: a one-sample view, which reads a regular texture since Metal's
    MS textures need more than one sample (D3D11.3 22.4.7), the center pattern, whose samples all lie at the pixel
    center (19.2.4.1), and paired samples, each of the texture's standing for two of the resource's: a count every
-   device has (8 at feature level 11_0) where the GPU has half of it */
+   device has (8 at feature level 11_0) where the GPU has half of it. a nonzero plane count marks a view of planes: a
+   2D array of a layer per slice and sample, slice * count + sample, for a resource shaders write samples of (SM 6.7's
+   writable MSAA textures), as Metal has no shader writes to a multisample texture. its shader resource views also set
+   SINGLE, and its unordered access views are all such views. it keeps PAIRED for the positions of its samples, whose
+   planes hold the resource's own */
 enum SM50_TEXTURE_MULTISAMPLE_METADATA : uint64_t {
   SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE = 1 << 0,
   SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED = 1 << 1,
   SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED = 1 << 2,
+  SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT = 8,
+  SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT_MASK = 0xff,
 };
 
 /* a minimum or maximum filter (D3D12_FILTER_REDUCTION_TYPE_MINIMUM, _MAXIMUM): the texels the filter would weight
@@ -572,7 +601,9 @@ enum SM50_SAMPLER_ADDRESS {
    low and high, in its descriptor's third qword */
 struct SM50_SAMPLER_BORDER {
   uint64_t white_sampler;
-  uint64_t padding;
+  /* 1: `color` holds the bits of integers (D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR), which an integer texture takes as
+     they are, unclamped; 0: floats, which an integer texture converts */
+  uint64_t integer;
   float color[4];
 };
 
@@ -598,12 +629,28 @@ enum SM50_SHADER_FLAG {
   /* no sampler reduces where Metal cannot (SM50_SAMPLER_REDUCTION): samples leave out the minimum and maximum filters'
      emulation */
   SM50_SHADER_FLAG_NO_MINMAX_FILTER = 1 << 9,
+  /* no sampler compares point-filtered texels with EQUAL or NOT_EQUAL: SampleCmpLevelZero leaves out ComparePointAtZero */
+  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO = 1 << 10,
+  /* no sampler filters anisotropically (MaxAnisotropy > 1): SampleImplicit leaves out anisotropic gradient emulation */
+  SM50_SHADER_FLAG_NO_ANISO_BIAS = 1 << 11,
+  /* a view instanced pipeline draws once for each view (D3D12 View Instancing, tier 1): SV_ViewID is the view, and the
+     stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,
+     0 where it outputs none (SM50_BINDING_INDEX_VIEW_INSTANCE). without it SV_ViewID is 0 */
+  SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 12,
   /* simd_is_helper_thread() is true for every pixel lane (non-Apple GPUs, seen on AMDRadeonX6000MTLDriver): pixel shaders
      take no lane for a helper, as helper lanes are not in SIMD-group operations there */
-  SM50_SHADER_FLAG_NO_HELPER_QUERY = 1 << 10,
+  SM50_SHADER_FLAG_NO_HELPER_QUERY = 1 << 13,
   /* the device lacks native texture 64-bit atomic min/max (NO_ATOMIC_MINMAX64) but supports native 64-bit atomic
      min/max on device buffers, allowing linear buffer-backed 2D textures and buffers to run lock-free */
-  SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64 = 1 << 11,
+  SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64 = 1 << 14,
+};
+
+/* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
+struct SM50_VIEW_INSTANCE {
+  uint32_t view;
+  uint32_t render_target_array_index;
+  uint32_t viewport_array_index;
+  uint32_t padding;
 };
 
 struct SM50_SHADER_COMMON_DATA {
@@ -681,13 +728,27 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   /* lines reach the rasterizer as quadrilaterals (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's quad_lines), whose
      barycentrics are SM50_BARYCENTRIC_ROWS */
   bool quad_lines;
+  /* lines reach the rasterizer as SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines: the shader runs only on the
+     pixels the diamond rule covers, of the line whose snapped ends are SM50_CONSERVATIVE_VARYINGS' first four, takes
+     every sample as covered, divides its perspective inputs by SM50_CONSERVATIVE_RCP_W's, and takes the fifth for its
+     position's z and depth: such a pixel shader forces no early tests */
+  bool diamond_lines;
+  /* the triangle's depth bias comes from the mesh stage (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias) and is
+     added to SV_Position's z */
+  bool depth_bias;
   /* with conservative: the mesh stage passes on the polygon of the pixels the primitive touches
      (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's conservative_hull), so the shader tests no pixel, and writes the depth
      only where Metal would clamp it otherwise: when the shader may discard or change its coverage, or writes memory */
   bool conservative_hull;
-  /* SV_PrimitiveID is the patch the compute tessellator's domain stage passes on in SM50_PATCH_VARYING
-     (SM50_SHADER_PSO_TESSELLATOR_DATA's compute): an indexed draw's primitive is its triangle */
-  bool patch_varying;
+  /* with conservative, at one raster sample: a target-independent rasterizer's sample count (ForcedSampleCount over 1
+     with render targets, D3D11.3 3.5.6.2, or without targets one the GPU does not rasterize, 3.5.6.4), whose standard
+     pattern the shader finds covered by the polygon itself. its coverage input, centroids and inputs at a sample are
+     of that pattern; a pixel of no sample covered is discarded, and the target's one sample written by any other. 0
+     for none */
+  uint32_t forced_samples;
+  /* the depth attachment is D24, which Metal keeps in Depth32Float: a written depth is rounded to 24 bits after its
+     clamp, as the output merger does before its test (D3D11.3 17.11) */
+  bool unorm24_depth;
 };
 
 /* conservative rasterization's per-primitive varyings, flat floats named "mullion_conservative0" and on: the corners
@@ -707,11 +768,18 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
    SM50_CONSERVATIVE_CORNERS corners once, and once more for each quadrant its edges' normals turn through there, four
    in all (some of them repeated) */
 #define SM50_CONSERVATIVE_HULL_POINTS (4 + SM50_CONSERVATIVE_CORNERS)
-/* what a conservative rasterizer's mesh stage reads: the viewports by viewport array index (x, y, width, height), then
-   whether the pipeline clips depth and whether its front faces are counterclockwise (1 or 0) */
+/* what a conservative rasterizer's or diamond line's mesh stage reads: the viewports by viewport array index (x, y,
+   width, height), then whether the pipeline clips depth and whether its front faces are counterclockwise (1 or 0),
+   and the faces it culls (0 none, 1 front, 2 back); then the depth bias a diamond line's mesh stage adds to a
+   triangle's edges, as one with SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias adds it to its triangles (D3D11.3
+   15.10): DepthBias, SlopeScaledDepthBias, DepthBiasClamp, and the unit DepthBias counts, 0 where it follows the
+   exponent of the primitive's largest z (mullion's DepthBiasUnit); then each
+   viewport's MinDepth and MaxDepth */
 struct SM50_CONSERVATIVE_VIEWPORTS {
   float viewports[16][4];
   float state[4];
+  float bias[4];
+  float depths[16][4];
 };
 
 /* what a coarse shading pixel shader binds at SM50_BINDING_INDEX_SHADING_RATE: RSSetShadingRate's rate and combiners,
@@ -776,12 +844,10 @@ struct SM50_SHADER_GS_PASS_THROUGH_DATA {
    a pixel where one of the varyings and both its derivatives are 0. a primitive Metal clips keeps a nonzero point of
    it when it has one, as the points it adds lie between a corner and the next */
 #define SM50_CULL_VARYING "mullion_cull"
-/* the compute tessellator's patch, a flat uint from the domain stage */
-#define SM50_PATCH_VARYING "mullion_patch"
 
 /* a geometry pipeline's object threadgroup takes a warp of the draw's vertices: as many whole input primitives as
    its threads, no more than a SIMD group's, and its payload hold. the payload has four words, then the vertices'
-   output registers, and nine words at its end (dxbc_converter_gs.cpp) */
+   output registers, and nine words at its end (dxbc_converter_gs.cpp), SM50_GEOMETRY_PAYLOAD_SIZE bytes at most */
 enum {
   SM50_GEOMETRY_PAYLOAD_SIZE = 16256,
   SM50_GEOMETRY_WARP_THREADS = 32,
@@ -791,11 +857,24 @@ struct SM50_GEOMETRY_WARP {
   uint32_t vertices;   /* how far on the next threadgroup starts */
   uint32_t primitives; /* whole primitives, each a mesh threadgroup; none when not one fits */
 };
+/* the most vertices an object threadgroup reads, of any primitive, from a vertex shader with `registers` output
+   registers */
+static inline uint32_t
+SM50GeometryWarpThreads(uint32_t registers) {
+  uint32_t room = (SM50_GEOMETRY_PAYLOAD_SIZE / 4 - 4 - 9) / (4 * (registers ? registers : 1));
+  return room < SM50_GEOMETRY_WARP_THREADS ? room : SM50_GEOMETRY_WARP_THREADS;
+}
+/* the bytes of the payload of a geometry pipeline whose vertex shader has `registers` output registers, the
+   pipeline's payload_memory_length: room for SM50GeometryWarpThreads vertices whatever the topology, rounded up to
+   16 bytes as Metal Shader Converter pads its payload, which also keeps the 64-bit words at its end aligned */
+static inline uint32_t
+SM50GeometryPayloadSize(uint32_t registers) {
+  return ((4 + SM50GeometryWarpThreads(registers) * 4 * registers + 9) * 4 + 15) & ~15u;
+}
 /* for input primitives of `per_primitive` vertices, from a vertex shader with `registers` output registers */
 static inline struct SM50_GEOMETRY_WARP
 SM50GeometryWarp(uint32_t per_primitive, bool strip, uint32_t registers) {
-  uint32_t room = (SM50_GEOMETRY_PAYLOAD_SIZE / 4 - 4 - 9) / (4 * (registers ? registers : 1));
-  uint32_t threads = room < SM50_GEOMETRY_WARP_THREADS ? room : SM50_GEOMETRY_WARP_THREADS;
+  uint32_t threads = SM50GeometryWarpThreads(registers);
   struct SM50_GEOMETRY_WARP warp = {0, 0, 0};
   if (threads < per_primitive)
     return warp;
@@ -810,6 +889,15 @@ SM50GeometryWarp(uint32_t per_primitive, bool strip, uint32_t registers) {
     warp.vertices = strip ? warp.primitives * 2 : warp.threads;
   }
   return warp;
+}
+
+/* the geometry shader invocations each mesh threadgroup of a geometry pipeline runs, one a thread, from the shader's
+   MeshInvocations: a conservative pipeline's and one that streams output run one each, as a mesh threadgroup after a
+   tessellator does (its threads are the domain stage's). a draw's mesh threadgroups have this many threads, and the
+   object stage starts one for each of that many of its primitives (rounded up), for each instance */
+static inline uint32_t
+SM50GeometryMeshInvocations(uint32_t mesh_invocations, bool conservative, bool stream_output) {
+  return conservative || stream_output || !mesh_invocations ? 1 : mesh_invocations;
 }
 
 /* the 64-bit counts a draw's shaders add to at SM50_BINDING_INDEX_PIPELINE_STATISTICS, in its words' order: a pixel
@@ -845,6 +933,14 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
   /* the lines passed on are quadrilaterals (D3D11.3 3.4.5): two counterclockwise triangles, which the pipeline
      draws with no culling, no depth bias, solid fill and counterclockwise front faces, as lines are drawn */
   bool quad_lines;
+  /* lines, or the edges of triangles the pipeline draws as wireframe, rasterize by the diamond rule (D3D11.3 3.4.3):
+     diamond_lines quadrilaterals, which the pipeline draws as quad_lines' are, the viewports at
+     SM50_BINDING_INDEX_VIEWPORTS, their triangles' edges with the depth bias there */
+  bool diamond_lines;
+  /* the triangles passed on take the depth bias at SM50_BINDING_INDEX_VIEWPORTS, which the pixel shader adds to
+     SV_Position's z (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bias): a pipeline without a depth attachment, whose
+     z reaches nothing else, clipped before the bias as D3D clips it (D3D11.3 15.10, 16.3.1) */
+  bool depth_bias;
   /* the pixel shader reads barycentrics, which quadrilaterals and conservative triangles pass on as
      SM50_BARYCENTRIC_ROWS */
   bool barycentrics;
@@ -865,7 +961,8 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
      SM50_CONSERVATIVE_HULL_POINTS - 2 Metal triangles. Metal rasterizes a pixel at its center, so what it covers is
      what D3D does and the pixel shader tests nothing (SM50_SHADER_PSO_PIXEL_SHADER_DATA's conservative_hull) */
   bool conservative_hull;
-  /* with conservative_hull: the pixel shader reads SV_InnerCoverage, so the hull's points pass on the polygon too
+  /* with conservative_hull: the pixel shader tests pixels against the polygon, for SV_InnerCoverage or a forced
+     sample count's coverage (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples), so the hull's points pass it on too
      (SM50_CONSERVATIVE_VARYINGS), which they otherwise leave out */
   bool conservative_inner;
 };
@@ -878,7 +975,9 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
      threadgroups */
   uint32_t mesh_vertex_size;
   /* a geometry shader after the domain shader, or 0: the mesh stage then runs both, in a mesh threadgroup for each
-     primitive a workload may have and each geometry instance. an object threadgroup starts at most
+     primitive a workload may have and each geometry instance; so it does with stream output (its
+     SM50_SHADER_STREAM_OUTPUT_DATA, which the hull stage takes too) and none, through a geometry shader that passes
+     each primitive on. an object threadgroup starts at most
      `max_mesh_threadgroups` of them, which lowers the factor (MTLRenderPipelineState's
      maxTotalThreadgroupsPerMeshGrid); 0 when the device tells none, and one grid has them all */
   uint32_t max_mesh_threadgroups;
@@ -889,15 +988,6 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
   uint32_t flat_inputs;
   uint32_t noperspective_inputs;
   bool barycentrics;
-  /* Metal's tessellator: the vertex and hull shaders as a kernel the draw dispatches before its render pass, the
-     domain shader as a post-tessellation vertex function. a triangle or quad domain of integer or pow2 partitioning
-     whose tessellator outputs triangles, with no geometry shader, conservative rasterization or cull distance */
-  bool native;
-  /* with native, the tessellator in compute (Metal 4 has none of its own): the hull kernel writes each patch's factors
-     as the hull shader made them, below MaxTessFactor, as floats (the inside first, then the edges), and the domain
-     shader is a vertex function of an indexed draw whose vertices are the compute tessellator's points
-     (SM50_BINDING_INDEX_TESSELLATION_POINTS, struct tess_point), any partitioning */
-  bool compute;
 };
 
 /* the libraries whose functions a library's shader may call: those of its state object */

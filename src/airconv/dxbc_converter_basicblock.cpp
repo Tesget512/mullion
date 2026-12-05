@@ -79,7 +79,7 @@ auto extend_to_vec4(pvalue value) {
         return ctx.builder.CreateShuffleVector(value, {0, 1, 1, 1});
       if (vecTy->getNumElements() == 1)
         return ctx.builder.CreateShuffleVector(value, {0, 0, 0, 0});
-      assert(0 && "?");
+      llvm_unreachable("unhandled vector width");
     } else {
       return ctx.builder.CreateVectorSplat(4, value);
     }
@@ -124,7 +124,7 @@ auto to_desired_type_from_int_vec4(pvalue vec4, llvm::Type *desired, uint32_t ma
           return ctx.builder.CreateExtractElement(
             ctx.builder.CreateBitCast(vec4, ctx.types._float4), (uint64_t)__builtin_ctz(mask)
           );
-        assert(0 && "unhandled vec4");
+        llvm_unreachable("unhandled vec4");
       };
     return convert(vec4, desired);
   });
@@ -334,7 +334,7 @@ pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array
         llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
       return load_from_array_at(
                ctx.resource.output.ptr_int4, const_index
-             ) >>= [=, &ctx](auto ivec4) {
+             ) >>= [=](auto ivec4) {
         auto desired_type =
           ctx.function->getReturnType()->getStructElementType(to_element);
         uint32_t stored_mask = 0;
@@ -342,10 +342,26 @@ pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array
           stored_mask |= (mask >> channels[c] & 1) << c;
         auto stored = ctx.builder.CreateShuffleVector(ivec4, channels);
         return to_desired_type_from_int_vec4(stored, desired_type, stored_mask) |
-               [=, &ctx](auto value) {
+               [=](auto value) {
                  return ctx.builder.CreateInsertValue(ret, value, {to_element});
                };
       };
+    });
+  };
+}
+
+// a render target array index or viewport index output, which a view instanced draw adds its location to
+// (llvm::air::AIRBuilder::ViewLayer, ViewViewport)
+std::function<IRValue(pvalue)>
+pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool viewport) {
+  return [=](pvalue ret) {
+    return make_irvalue_bind([=](context ctx) -> IRValue {
+      auto value = co_yield pop_output_reg(from_reg, mask, to_element)(ret);
+      auto offset = viewport ? ctx.air.ViewViewport : ctx.air.ViewLayer;
+      if (!offset)
+        co_return value;
+      auto index = ctx.builder.CreateExtractValue(value, {to_element});
+      co_return ctx.builder.CreateInsertValue(value, ctx.builder.CreateAdd(index, offset), {to_element});
     });
   };
 }
@@ -389,6 +405,14 @@ pop_mesh_output_primitive_id(uint32_t from_reg, uint32_t mask, pvalue primitive_
       co_yield load_from_array_at(ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
   );
   ctx.air.CreateSetMeshPrimitiveID(primitive_id, result);
+  co_return {};
+}
+
+// layer 0 for a primitive of a shader that names none, in a view instanced draw (SM50ShaderInternal::mesh_handlers)
+IREffect
+pop_mesh_output_default_render_target_array_index(pvalue primitive_id) {
+  auto ctx = co_yield get_context();
+  ctx.air.CreateSetMeshRenderTargetArrayIndex(primitive_id, ctx.builder.getInt32(0));
   co_return {};
 }
 

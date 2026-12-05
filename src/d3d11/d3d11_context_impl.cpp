@@ -30,6 +30,7 @@
 #include "d3d11_device_child.hpp"
 #include "d3d11_enumerable.hpp"
 #include "d3d11_interfaces.hpp"
+#include "util_hotpatch.h"
 #include "d3d11_private.h"
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
@@ -223,6 +224,9 @@ is_adjacency_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
 inline D3D_PRIMITIVE
 to_input_primitive(D3D11_PRIMITIVE_TOPOLOGY topo) {
   switch (topo) {
+  // none bound yet (ClearState), which a rasterizer state set before the draw asks about
+  case D3D_PRIMITIVE_TOPOLOGY_UNDEFINED:
+    return D3D_PRIMITIVE_UNDEFINED;
   case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
   case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
     return D3D_PRIMITIVE_LINE_ADJ;
@@ -294,6 +298,19 @@ public:
       break;
     }
   };
+
+  // a depth stencil or multisampled texture, which the runtime copies only whole
+  bool
+  WholeOnly() const {
+    switch (Dimension) {
+    case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+      return Texture1DDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL;
+    case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+      return (Texture2DDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) || Texture2DDesc.SampleDesc.Count > 1;
+    default:
+      return false;
+    }
+  }
 };
 
 class TextureCopyCommand {
@@ -1091,6 +1108,9 @@ public:
     }
   }
 
+  // Assetto Corsa's Custom Shaders Patch detours ResolveSubresource with an x86 jump for its MSAA resolve. In an
+  // x86_64 process on ARM64EC that would land on ARM64 code; a hybrid patchable function gives it an x64 entry to patch.
+  MULLION_HOTPATCHABLE
   void
   STDMETHODCALLTYPE
   ResolveSubresource(
@@ -1266,6 +1286,10 @@ public:
       break;
     }
     default:
+      // the runtime passes a copy with a depth stencil or multisampled texture to a driver only with no box and no
+      // offsets (PFND3D11_1DDI_RESOURCECOPYREGION), and drops any other
+      if ((pSrcBox || DstX || DstY || DstZ) && (Dst.WholeOnly() || Src.WholeOnly()))
+        return;
       CopyTexture(TextureCopyCommand(Dst, DstSubresource, DstX, DstY, DstZ, Src, SrcSubresource, pSrcBox));
       break;
     }
@@ -1647,6 +1671,8 @@ public:
       draw_argument->StartInstance = StartInstanceLocation;
 
       auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
+      if (!PatchCountPerInstance)
+        return;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
@@ -1663,14 +1689,18 @@ public:
         enc.countPipelineStatistics(VertexCountPerInstance, InstanceCount, std::pair{NumControlPoint, NumControlPoint});
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
-      cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
-      cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
-      cmd.instance_count = InstanceCount;
-      cmd.threads_per_patch = ThreadsPerPatch;
-      cmd.patch_per_group = PatchPerGroup;
-      cmd.patch_per_mesh_instance = PatchPerObjectInstance;
-      cmd.parts = enc.tess_parts;
+      enc.encodeTessellationTemplates();
+      auto draw = [&] {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
+        cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
+        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+        cmd.instance_count = InstanceCount;
+        cmd.threads_per_patch = ThreadsPerPatch;
+        cmd.patch_per_group = PatchPerGroup;
+        cmd.patch_per_mesh_instance = PatchPerObjectInstance;
+        cmd.parts = enc.tess_parts;
+      };
+      TessellationStreamOutput(enc, PatchPerObjectInstance, InstanceCount, draw);
     });
   }
 
@@ -1730,17 +1760,37 @@ public:
                                     index_stride, index_buffer_offset, StartIndexLocation);
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed>();
-      cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexed;
-      cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
-      cmd.instance_count = InstanceCount;
-      cmd.threads_per_patch = ThreadsPerPatch;
-      cmd.patch_per_group = PatchPerGroup;
-      cmd.patch_per_mesh_instance = PatchPerObjectInstance;
-      cmd.parts = enc.tess_parts;
-      cmd.index_buffer = index_buffer;
-      cmd.index_buffer_offset = index_buffer_offset;
+      enc.encodeTessellationTemplates();
+      auto draw = [&] {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed>();
+        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexed;
+        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+        cmd.instance_count = InstanceCount;
+        cmd.threads_per_patch = ThreadsPerPatch;
+        cmd.patch_per_group = PatchPerGroup;
+        cmd.patch_per_mesh_instance = PatchPerObjectInstance;
+        cmd.parts = enc.tess_parts;
+        cmd.index_buffer = index_buffer;
+        cmd.index_buffer_offset = index_buffer_offset;
+      };
+      TessellationStreamOutput(enc, PatchPerObjectInstance, InstanceCount, draw);
     });
+  }
+
+  // a tessellated draw, which with stream output runs twice (encodeStreamOutputDraw): its object threadgroups are
+  // `groups` patch groups of each of `instances`, each with the pipeline's workloads. no `groups` is an indirect draw's,
+  // whose marshal sizes its scratch. returns the stream output targets' address, or 0 for none
+  template <typename Draw>
+  static uint64_t
+  TessellationStreamOutput(ArgumentEncodingContext &enc, uint32_t groups, uint32_t instances, Draw &&draw) {
+    auto encoder = enc.currentRenderEncoder();
+    if (!encoder->so_count_pso) {
+      draw();
+      return 0;
+    }
+    return enc.encodeStreamOutputDraw(
+        groups, instances, encoder->so_workload_invocations, draw, encoder->so_workloads
+    );
   }
 
   void
@@ -1769,7 +1819,7 @@ public:
           warp_count, InstanceCount,
           get_gs_max_object_threadgroups(
               topo, vertex_registers, enc.currentRenderEncoder()->geometry_mesh_instances, max_object_threadgroups,
-              mesh_budget
+              mesh_budget, enc.currentRenderEncoder()->geometry_mesh_invocations
           )
       );
       if (!parts)
@@ -1787,7 +1837,8 @@ public:
         cmd.warp_count = warp_count;
         cmd.vertex_per_warp = vertex_per_warp;
         cmd.max_object_threadgroups = *parts;
-        cmd.mesh_threads = 1;
+        // a geometry shader invocation a thread
+        cmd.mesh_threads = enc.currentRenderEncoder()->geometry_mesh_invocations;
       };
       auto encoder = enc.currentRenderEncoder();
       if (encoder->so_count_pso)
@@ -1826,7 +1877,7 @@ public:
           warp_count, InstanceCount,
           get_gs_max_object_threadgroups(
               topo, vertex_registers, enc.currentRenderEncoder()->geometry_mesh_instances, max_object_threadgroups,
-              mesh_budget
+              mesh_budget, enc.currentRenderEncoder()->geometry_mesh_invocations
           )
       );
       if (!parts)
@@ -1845,7 +1896,8 @@ public:
         cmd.warp_count = warp_count;
         cmd.vertex_per_warp = vertex_per_warp;
         cmd.max_object_threadgroups = *parts;
-        cmd.mesh_threads = 1;
+        // a geometry shader invocation a thread
+        cmd.mesh_threads = enc.currentRenderEncoder()->geometry_mesh_invocations;
         cmd.index_buffer = index_buffer;
         cmd.index_buffer_offset = index_buffer_offset;
       };
@@ -1973,7 +2025,8 @@ public:
         );
         auto encoder = enc.currentRenderEncoder();
         auto max_part = get_gs_max_object_threadgroups(
-            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget
+            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
+            encoder->geometry_mesh_invocations
         );
         auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers);
         uint32_t invocations = vertex_per_warp * encoder->so_geometry_instances;
@@ -1999,6 +2052,7 @@ public:
           cmd.vertex_per_warp = vertex_per_warp;
           cmd.parts = parts;
           cmd.origins_offset = dispatch_arg.offset;
+          cmd.mesh_threads = encoder->geometry_mesh_invocations;
           cmd.indirect_args_buffer = buffer->buffer();
           cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
           cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
@@ -2035,7 +2089,8 @@ public:
         );
         auto encoder = enc.currentRenderEncoder();
         auto max_part = get_gs_max_object_threadgroups(
-            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget
+            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
+            encoder->geometry_mesh_invocations
         );
         auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers);
         uint32_t invocations = vertex_per_warp * encoder->so_geometry_instances;
@@ -2062,6 +2117,7 @@ public:
           cmd.vertex_per_warp = vertex_per_warp;
           cmd.parts = parts;
           cmd.origins_offset = dispatch_arg.offset;
+          cmd.mesh_threads = encoder->geometry_mesh_invocations;
           cmd.indirect_args_buffer = buffer->buffer();
           cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
           cmd.index_buffer = index_buffer;
@@ -2103,21 +2159,23 @@ public:
           enc.countPipelineStatistics(0, 0, std::pair{NumControlPoint, NumControlPoint}, 0, 0, 0,
                                      buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
         enc.bumpVisibilityResultOffset();
-        enc.encodeTSDispatchArgumentsMarshal(
-            buffer->buffer(), buffer->gpuAddress() + buffer_offset,
-            AlignedByteOffsetForArgs, NumControlPoint, PatchPerGroup, enc.tess_parts,
-            dispatch_arg.gpu_buffer, dispatch_arg.gpu_address,
-            dispatch_arg.offset, max_object_threadgroups);
         enc.resolveRenderPassBarrier();
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
-        cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-        cmd.dispatch_args_offset = dispatch_arg.offset;
-        cmd.patch_per_group = PatchPerGroup;
-        cmd.threads_per_patch = ThreadsPerPatch;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
-        cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        enc.encodeTessellationTemplates();
+        auto draw = [&] {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
+          cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
+          cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+          cmd.dispatch_args_offset = dispatch_arg.offset;
+          cmd.patch_per_group = PatchPerGroup;
+          cmd.threads_per_patch = ThreadsPerPatch;
+          cmd.indirect_args_buffer = buffer->buffer();
+          cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
+          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        };
+        TessellationDispatchMarshal(
+            enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
+            dispatch_arg, max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
+        );
       });
     }
   }
@@ -2146,25 +2204,49 @@ public:
                                       index_stride, index_buffer_offset, 0,
                                      buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
         enc.bumpVisibilityResultOffset();
-        enc.encodeTSDispatchArgumentsMarshal(
-            buffer->buffer(), buffer->gpuAddress() + buffer_offset,
-            AlignedByteOffsetForArgs, NumControlPoint, PatchPerGroup, enc.tess_parts,
-            dispatch_arg.gpu_buffer, dispatch_arg.gpu_address,
-            dispatch_arg.offset, max_object_threadgroups);
         enc.resolveRenderPassBarrier();
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect;
-        cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-        cmd.dispatch_args_offset = dispatch_arg.offset;
-        cmd.patch_per_group = PatchPerGroup;
-        cmd.threads_per_patch = ThreadsPerPatch;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
-        cmd.index_buffer = index_buffer;
-        cmd.index_buffer_offset = index_buffer_offset;
-        cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        enc.encodeTessellationTemplates();
+        auto draw = [&] {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect>();
+          cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect;
+          cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+          cmd.dispatch_args_offset = dispatch_arg.offset;
+          cmd.patch_per_group = PatchPerGroup;
+          cmd.threads_per_patch = ThreadsPerPatch;
+          cmd.indirect_args_buffer = buffer->buffer();
+          cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
+          cmd.index_buffer = index_buffer;
+          cmd.index_buffer_offset = index_buffer_offset;
+          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        };
+        TessellationDispatchMarshal(
+            enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
+            dispatch_arg, max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
+        );
       });
     }
+  }
+
+  // the marshal that makes an indirect tessellated draw's grid from its arguments (`args_va`, `args_offset` past it):
+  // with stream output at `targets`, the one that also gives the targets their scratch
+  static void
+  TessellationDispatchMarshal(
+      ArgumentEncodingContext &enc, WMT::Buffer args, uint64_t args_va, uint32_t args_offset, uint32_t control_points,
+      const auto &dispatch, uint64_t max_object_threadgroups, uint64_t targets
+  ) {
+    auto patch_per_group = 32 / enc.tess_threads_per_patch;
+    auto encoder = enc.currentRenderEncoder();
+    if (targets)
+      enc.encodeGSDispatchArgumentsMarshal(
+          args, args_va, args_offset, 1, dispatch.gpu_buffer, dispatch.gpu_address, dispatch.offset,
+          max_object_threadgroups, enc.tess_parts, 0, targets, encoder->so_workload_invocations, control_points,
+          patch_per_group, encoder->so_workloads
+      );
+    else
+      enc.encodeTSDispatchArgumentsMarshal(
+          args, args_va, args_offset, control_points, patch_per_group, enc.tess_parts, dispatch.gpu_buffer,
+          dispatch.gpu_address, dispatch.offset, max_object_threadgroups
+      );
   }
 
   void
@@ -2233,7 +2315,8 @@ public:
         uint32_t max_vertices = offset < vertices->length() ? (vertices->length() - offset) / stride : 0;
         uint32_t max_warps = max_vertices / vertex_increment_per_warp + (max_vertices % vertex_increment_per_warp != 0);
         auto max_part = get_gs_max_object_threadgroups(
-            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget
+            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
+            encoder->geometry_mesh_invocations
         );
         // each part's origin (8 bytes), then each part's grid
         auto parts = indirect_geometry_parts(max_part, std::max(max_warps, 1u));
@@ -2252,6 +2335,7 @@ public:
           cmd.vertex_per_warp = vertex_per_warp;
           cmd.parts = parts;
           cmd.origins_offset = dispatch.offset;
+          cmd.mesh_threads = encoder->geometry_mesh_invocations;
           cmd.indirect_args_buffer = arguments.gpu_buffer;
           cmd.indirect_args_offset = arguments.offset;
           cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
@@ -2267,20 +2351,22 @@ public:
         }
       } else if (status == DrawCallStatus::Tessellation) {
         auto dispatch = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
-        auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-        enc.encodeTSDispatchArgumentsMarshal(
-            arguments.gpu_buffer, arguments.gpu_address, arguments.offset, ControlPointCount, PatchPerGroup, enc.tess_parts,
-            dispatch.gpu_buffer, dispatch.gpu_address, dispatch.offset, max_object_threadgroups
+        enc.encodeTessellationTemplates();
+        auto draw = [&] {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
+          cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
+          cmd.dispatch_args_buffer = dispatch.gpu_buffer;
+          cmd.dispatch_args_offset = dispatch.offset;
+          cmd.patch_per_group = 32 / enc.tess_threads_per_patch;
+          cmd.threads_per_patch = enc.tess_threads_per_patch;
+          cmd.indirect_args_buffer = arguments.gpu_buffer;
+          cmd.indirect_args_offset = arguments.offset;
+          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        };
+        TessellationDispatchMarshal(
+            enc, arguments.gpu_buffer, arguments.gpu_address, arguments.offset, ControlPointCount, dispatch,
+            max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
         );
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
-        cmd.dispatch_args_buffer = dispatch.gpu_buffer;
-        cmd.dispatch_args_offset = dispatch.offset;
-        cmd.patch_per_group = PatchPerGroup;
-        cmd.threads_per_patch = enc.tess_threads_per_patch;
-        cmd.indirect_args_buffer = arguments.gpu_buffer;
-        cmd.indirect_args_offset = arguments.offset;
-        cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
       } else {
         ordinary(enc);
       }
@@ -2407,11 +2493,11 @@ public:
   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
-      state_.InputAssembler.InputLayout = expected.ptr();
-    } else {
-      state_.InputAssembler.InputLayout = nullptr;
-    }
+    auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout);
+    // the layout the context has changes no pipeline
+    if (state_.InputAssembler.InputLayout.ptr() == expected.ptr())
+      return;
+    state_.InputAssembler.InputLayout = expected.ptr();
     InvalidateRenderPipeline();
   }
   void
@@ -2453,6 +2539,10 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     auto pBuffer = GetResourceCommon(pIndexBuffer);
+    // the buffer, format and offset the context has are bound already
+    if (pBuffer && state_.InputAssembler.IndexBuffer.ptr() == pBuffer &&
+        state_.InputAssembler.IndexBufferFormat == Format && state_.InputAssembler.IndexBufferOffset == Offset)
+      return;
     if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) {
       state_.InputAssembler.IndexBuffer = pBuffer;
       EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
@@ -2768,8 +2858,8 @@ public:
             enc.queue().counter_pool.updateCounter(filled, offset);
           enc.bindStreamOutputBuffer(slot, forward_rc(buffer), forward_rc(filled));
         });
-      } else {
-        state_.StreamOutput.Targets.unbind(slot);
+      } else if (state_.StreamOutput.Targets.unbind(slot)) {
+        // a slot with no target has none to unbind, as a shader resource slot has none
         EmitST([=](ArgumentEncodingContext &enc) mutable {
           enc.bindStreamOutputBuffer(slot, {}, {});
         });
@@ -2784,7 +2874,7 @@ public:
 
     if (!ppSOTargets)
       return;
-    for (unsigned i = 0; i < std::min<uint32_t>(D3D11_SO_BUFFER_SLOT_COUNT, NumBuffers); i++) {
+    for (unsigned i = 0; i < NumBuffers; i++) {
       if (state_.StreamOutput.Targets.test_bound(i)) {
         state_.StreamOutput.Targets[i].Buffer->QueryInterface(IID_PPV_ARGS(&ppSOTargets[i]));
       } else {
@@ -2797,7 +2887,7 @@ public:
                                UINT *pOffsets) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    for (unsigned i = 0; i < std::min<uint32_t>(D3D11_SO_BUFFER_SLOT_COUNT, NumBuffers); i++) {
+    for (unsigned i = 0; i < NumBuffers; i++) {
       if (state_.StreamOutput.Targets.test_bound(i)) {
         if (ppSOTargets)
           state_.StreamOutput.Targets[i].Buffer->QueryInterface(riid, &ppSOTargets[i]);
@@ -2979,7 +3069,7 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (StartSlot + NumUAVs > D3D11_1_UAV_SLOT_COUNT)
+    if (!state_.ComputeStageUAV.UAVs.holds(StartSlot, NumUAVs))
       return;
     if (!ValidateMultiOutput(0, nullptr, NumUAVs, ppUnorderedAccessViews))
       return;
@@ -3039,7 +3129,7 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     for (auto i = 0u; i < NumUAVs; i++) {
-      if (state_.ComputeStageUAV.UAVs.test_bound(StartSlot + i)) {
+      if (state_.ComputeStageUAV.UAVs.test_bound(uint64_t(StartSlot) + i)) {
         state_.ComputeStageUAV.UAVs[StartSlot + i].View->QueryInterface(
             IID_PPV_ARGS(&ppUnorderedAccessViews[i])
         );
@@ -3113,9 +3203,10 @@ public:
   OMSetRenderTargets(
       UINT NumViews, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
   ) override {
-    OMSetRenderTargetsAndUnorderedAccessViews(
-        NumViews, ppRenderTargetViews, pDepthStencilView, NumViews, 0, NULL, NULL
-    );
+    // as Wine: more views than there are slots are cut to those, UINT_MAX too, which the other call would take as
+    // keeping the render targets; the UAVs from the first slot past them are none
+    const UINT end = std::min<UINT>(NumViews, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    OMSetRenderTargetsAndUnorderedAccessViews(end, ppRenderTargetViews, pDepthStencilView, end, 0, NULL, NULL);
   }
 
   void
@@ -3318,6 +3409,11 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    // as Wine: more render targets than there are are cut to those, a UAV range that does not fit drops the call
+    if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+      NumRTVs = std::min<UINT>(NumRTVs, std::size(state_.OutputMerger.RTVs));
+    if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS && !state_.OutputMerger.UAVs.holds(UAVStartSlot, NumUAVs))
+      return;
     if (!ValidateMultiOutput(NumRTVs, ppRenderTargetViews, NumUAVs, ppUnorderedAccessViews))
       return;
 
@@ -3466,7 +3562,7 @@ public:
     }
     if (ppUnorderedAccessViews) {
       for (unsigned i = 0; i < NumUAVs; i++) {
-        if (state_.OutputMerger.UAVs.test_bound(i + UAVStartSlot)) {
+        if (state_.OutputMerger.UAVs.test_bound(uint64_t(UAVStartSlot) + i)) {
           state_.OutputMerger.UAVs[i + UAVStartSlot].View->QueryInterface(IID_PPV_ARGS(&ppUnorderedAccessViews[i]));
         } else {
           ppUnorderedAccessViews[i] = nullptr;
@@ -3492,13 +3588,13 @@ public:
         should_invalidate_pipeline = true;
       }
     }
-    if (BlendFactor) {
-      memcpy(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]));
-    } else {
-      state_.OutputMerger.BlendFactor[0] = 1.0f;
-      state_.OutputMerger.BlendFactor[1] = 1.0f;
-      state_.OutputMerger.BlendFactor[2] = 1.0f;
-      state_.OutputMerger.BlendFactor[3] = 1.0f;
+    // the factor is encoded again only when it changes: a state set with the factor it had sets no blend color, and
+    // the stencil reference goes with the depth-stencil state, which OMSetDepthStencilState marks
+    const float ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float *factor = BlendFactor ? BlendFactor : ones;
+    if (memcmp(state_.OutputMerger.BlendFactor, factor, sizeof(float[4]))) {
+      memcpy(state_.OutputMerger.BlendFactor, factor, sizeof(float[4]));
+      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
     }
     if (state_.OutputMerger.SampleMask != SampleMask) {
       state_.OutputMerger.SampleMask = SampleMask;
@@ -3507,7 +3603,6 @@ public:
     if (should_invalidate_pipeline) {
       InvalidateRenderPipeline();
     }
-    dirty_state.set(DirtyState::BlendFactorAndStencilRef);
   }
   void
   STDMETHODCALLTYPE
@@ -3534,11 +3629,12 @@ public:
   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
-      state_.OutputMerger.DepthStencilState = expected.ptr();
-    } else {
-      state_.OutputMerger.DepthStencilState = nullptr;
-    }
+    auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState);
+    // the state and reference the context has are encoded already, as RSSetState's are: every pass starts with them
+    // marked
+    if (state_.OutputMerger.DepthStencilState == expected.ptr() && state_.OutputMerger.StencilRef == StencilRef)
+      return;
+    state_.OutputMerger.DepthStencilState = expected.ptr();
     state_.OutputMerger.StencilRef = StencilRef;
     dirty_state.set(DirtyState::DepthStencilState);
   }
@@ -3581,7 +3677,11 @@ public:
         // the forced sample count is rasterized with the pass's sample count and positions
         if (current_rs->ForcedSampleCount() != expected->ForcedSampleCount())
           InvalidateCurrentPass(true);
-        if (current_rs->QuadrilateralLines() != expected->QuadrilateralLines())
+        // and a target-independent rasterizer's only in solid fill (TargetIndependent)
+        if (current_rs->QuadrilateralLines() != expected->QuadrilateralLines() ||
+            DiamondLines(current_rs) != DiamondLines(expected.ptr()) ||
+            BiasedTriangles(current_rs) != BiasedTriangles(expected.ptr()) ||
+            (expected->ForcedSampleCount() > 1 && current_rs->Wireframe() != expected->Wireframe()))
           InvalidateRenderPipeline();
         state_.Rasterizer.RasterizerState = expected.ptr();
         dirty_state.set(DirtyState::RasterizerState);
@@ -3589,13 +3689,21 @@ public:
         ERR("RSSetState: invalid ID3D11RasterizerState object.");
       }
     } else {
-      if (state_.Rasterizer.RasterizerState) {
+      // the default state the context has is encoded already, as a state it was set to is
+      if (!state_.Rasterizer.RasterizerState)
+        return;
+      {
         if (state_.Rasterizer.RasterizerState->IsScissorEnabled() != default_rasterizer_state->IsScissorEnabled()) {
           dirty_state.set(DirtyState::Scissors);
         }
         if (state_.Rasterizer.RasterizerState->ForcedSampleCount() != default_rasterizer_state->ForcedSampleCount())
           InvalidateCurrentPass(true);
-        if (state_.Rasterizer.RasterizerState->QuadrilateralLines() != default_rasterizer_state->QuadrilateralLines())
+        auto current_rs = state_.Rasterizer.RasterizerState.ptr();
+        if (current_rs->QuadrilateralLines() != default_rasterizer_state->QuadrilateralLines() ||
+            DiamondLines(current_rs) != DiamondLines(default_rasterizer_state) ||
+            BiasedTriangles(current_rs) != BiasedTriangles(default_rasterizer_state) ||
+            (default_rasterizer_state->ForcedSampleCount() > 1 &&
+             current_rs->Wireframe() != default_rasterizer_state->Wireframe()))
           InvalidateRenderPipeline();
       }
       state_.Rasterizer.RasterizerState = nullptr;
@@ -3790,6 +3898,28 @@ public:
 #pragma endregion
 
 #pragma region Internal
+
+  // the bindings a rename of `resource` changes, each where it is bound: the next draw encodes again the tables of the
+  // stages it is bound to, and only those. `bind_flags` are what it may be bound as (a constant buffer, a vertex
+  // buffer, a shader resource); a stage table encodes whole when any of its slots is marked, so marking every stage's
+  // had each draw after a map of one buffer encode and track every stage's constant buffers again
+  void
+  DirtyBindingsOf(D3D11ResourceCommon *resource, UINT bind_flags) {
+    if (bind_flags & D3D11_BIND_VERTEX_BUFFER)
+      for (const auto &[slot, entry] : state_.InputAssembler.VertexBuffers)
+        if (entry.Buffer.ptr() == resource)
+          state_.InputAssembler.VertexBuffers.set_dirty(slot);
+    for (auto &stage : state_.ShaderStages) {
+      if (bind_flags & D3D11_BIND_CONSTANT_BUFFER)
+        for (const auto &[slot, entry] : stage.ConstantBuffers)
+          if (entry.Buffer.ptr() == resource)
+            stage.ConstantBuffers.set_dirty(slot);
+      if (bind_flags & D3D11_BIND_SHADER_RESOURCE)
+        for (const auto &[slot, entry] : stage.SRVs)
+          if (entry.SRV->resource_.ptr() == resource)
+            stage.SRVs.set_dirty(slot);
+    }
+  }
 
   // UpdateSubresource1 can rename DEFAULT buffers without granting CPU access (D3D11.3 5.6.9).
   virtual HRESULT MapResource(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
@@ -4068,6 +4198,10 @@ public:
         D3D11_ASSERT(0 && "unexpected shader object");
       }
     } else {
+      // a stage cleared that has no shader changes no pipeline: a state manager clears the hull, domain and
+      // geometry stages before every draw
+      if (!ShaderStage.Shader)
+        return;
       ShaderStage.Shader = nullptr;
     }
 
@@ -4112,7 +4246,7 @@ public:
     // a range is a multiple of 16 constants from a multiple of 16, no more than a shader is shown, and comes with
     // both arrays or neither (Microsoft Learn, VSSetConstantBuffers1). Windows drops a call with another, whole
     // (Wine's test_constant_buffer_offset)
-    if (!pFirstConstant != !pNumConstants)
+    if (!pFirstConstant != !pNumConstants || !ConstantBufferBindingSet::holds(StartSlot, NumBuffers))
       return;
     for (unsigned i = 0; pFirstConstant && i < NumBuffers; i++)
       if ((pFirstConstant[i] | pNumConstants[i]) % 16 || pNumConstants[i] > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)
@@ -4168,7 +4302,7 @@ public:
     auto &ShaderStage = state_.ShaderStages[Stage];
 
     for (auto i = 0u; i < NumBuffers; i++) {
-      if (ShaderStage.ConstantBuffers.test_bound(StartSlot + i)) {
+      if (ShaderStage.ConstantBuffers.test_bound(uint64_t(StartSlot) + i)) {
         auto &cb = ShaderStage.ConstantBuffers.at(StartSlot + i);
         if (ppConstantBuffers) {
           cb.Buffer->QueryInterface(IID_PPV_ARGS(&ppConstantBuffers[i]));
@@ -4245,6 +4379,8 @@ public:
   template <PipelineStage Stage>
   void
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
+    if (!SRVBindingSet::holds(StartSlot, NumViews))
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
 
@@ -4288,7 +4424,7 @@ public:
     if (!ppShaderResourceViews)
       return;
     for (auto i = 0u; i < NumViews; i++) {
-      if (ShaderStage.SRVs.test_bound(StartSlot + i)) {
+      if (ShaderStage.SRVs.test_bound(uint64_t(StartSlot) + i)) {
         ShaderStage.SRVs[StartSlot + i].SRV->QueryInterface(IID_PPV_ARGS(&ppShaderResourceViews[i]));
       } else {
         ppShaderResourceViews[i] = nullptr;
@@ -4299,6 +4435,8 @@ public:
   template <PipelineStage Stage>
   void
   SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) {
+    if (!SamplerBindingSet::holds(StartSlot, NumSamplers))
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     bool was_minmax = false;
@@ -4337,11 +4475,11 @@ public:
 
     auto &ShaderStage = state_.ShaderStages[Stage];
     if (ppSamplers) {
-      for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
-        if (ShaderStage.Samplers.test_bound(Slot)) {
-          ShaderStage.Samplers[Slot].Sampler->QueryInterface(IID_PPV_ARGS(&ppSamplers[Slot - StartSlot]));
+      for (unsigned i = 0; i < NumSamplers; i++) {
+        if (ShaderStage.Samplers.test_bound(uint64_t(StartSlot) + i)) {
+          ShaderStage.Samplers[StartSlot + i].Sampler->QueryInterface(IID_PPV_ARGS(&ppSamplers[i]));
         } else {
-          ppSamplers[Slot - StartSlot] = nullptr;
+          ppSamplers[i] = nullptr;
         }
       }
     }
@@ -4401,38 +4539,33 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
+    // as Wine's wined3d: a range that starts past the slots is dropped, and one that runs past them keeps what fits
+    if (!VertexBuffers.holds(StartSlot, 1))
+      return;
+    NumBuffers = std::min<UINT>(NumBuffers, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot);
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
       auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
+      // a null array binds 0, whether the slot's buffer is new or the one bound already
+      const UINT Stride = pStrides ? pStrides[slot - StartSlot] : 0;
+      const UINT Offset = pOffsets ? pOffsets[slot - StartSlot] : 0;
       if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) && ValidateIAHazard(pVertexBuffer)) {
         bool replaced = false;
         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
         if (!replaced) {
-          if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
-            VertexBuffers.set_dirty(slot);
-            entry.Stride = pStrides[slot - StartSlot];
-          }
-          if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
-            VertexBuffers.set_dirty(slot);
-            entry.Offset = pOffsets[slot - StartSlot];
-          }
+          // the buffer at the offset and stride it has is bound already
+          if (Stride == entry.Stride && Offset == entry.Offset)
+            continue;
+          VertexBuffers.set_dirty(slot);
+          entry.Stride = Stride;
+          entry.Offset = Offset;
           EmitST([=, offset = entry.Offset,
                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
             enc.bindVertexBufferOffset(slot, offset, stride);
           });
           continue;
         }
-        if (pStrides) {
-          entry.Stride = pStrides[slot - StartSlot];
-        } else {
-          ERR("SetVertexBuffers: stride is null");
-          entry.Stride = 0;
-        }
-        if (pOffsets) {
-          entry.Offset = pOffsets[slot - StartSlot];
-        } else {
-          ERR("SetVertexBuffers: offset is null");
-          entry.Stride = 0;
-        }
+        entry.Stride = Stride;
+        entry.Offset = Offset;
         entry.Buffer = pVertexBuffer;
           EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset,
                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
@@ -4454,7 +4587,7 @@ public:
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
     for (unsigned i = 0; i < NumBuffers; i++) {
-      if (!VertexBuffers.test_bound(i + StartSlot)) {
+      if (!VertexBuffers.test_bound(uint64_t(StartSlot) + i)) {
         if (ppVertexBuffers != NULL)
           ppVertexBuffers[i] = nullptr;
         if (pStrides != NULL)
@@ -5151,6 +5284,8 @@ public:
 
   bool promote_flush = false;
   unsigned active_visibility_queries_ = 0;
+  // of those, the occlusion ones: a pipeline statistics query reads no visibility count
+  unsigned active_occlusion_queries_ = 0;
   // the pipeline statistics of every draw so far, but the pixel shader's, which queries count on the GPU
   D3D11_QUERY_DATA_PIPELINE_STATISTICS pipeline_counts_{};
   D3D11_QUERY_DATA_PIPELINE_STATISTICS &PipelineCounts();
@@ -5192,6 +5327,18 @@ public:
     dirty_state.set(DirtyState::VisibilityQuery);
   }
 
+  // Metal counts a segment's samples in 32 bits (tests/native/visibility_width.swift): while an occlusion query
+  // counts, a draw after another in a segment takes one of its own, and only a draw of 2^32 samples alone wraps
+  bool
+  OcclusionCounting() {
+    return active_occlusion_queries_;
+  }
+  void
+  SplitVisibility() {
+    VisibilityQueryBoundary(true);
+    EmitST([](ArgumentEncodingContext &enc) { enc.splitVisibilityResult(); });
+  }
+
   /**
   Render pass can be invalidated by reasons:
   - render target changes (including depth stencil)
@@ -5222,6 +5369,7 @@ public:
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
+      unrasterized_pass_samples_ = 0;
       break;
     }
     case CommandBufferState::ComputeEncoderActive:
@@ -5321,6 +5469,12 @@ public:
   */
   bool
   SwitchToRenderEncoder() {
+    // a pass without targets rasterizes one sample for a target-independent rasterizer's draws, pairs for the others
+    if (unrasterized_pass_samples_ && cmdbuf_state == CommandBufferState::RenderEncoderActive &&
+        unrasterized_pass_samples_ !=
+            ForcedPassSamples(state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr()
+                                                                : default_rasterizer_state))
+      InvalidateCurrentPass();
     if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
       return true;
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
@@ -5414,7 +5568,17 @@ public:
         auto &viewport = state_.Rasterizer.viewports[0];
         render_target_width = so_only ? 1 : viewport.Width;
         render_target_height = so_only ? 1 : viewport.Height;
-        sample_count = std::max(1u, RasterSampleCount(device->GetMTLDevice(), rs->ForcedSampleCount()));
+        sample_count = ForcedPassSamples(rs);
+        uint32_t forced = rs->ForcedSampleCount();
+        unrasterized_pass_samples_ =
+            forced > 1 && RasterSampleCount(device->GetMTLDevice(), forced) < forced ? sample_count : 0;
+        // a count past the GPU's pairs (16) is a target-independent rasterizer's alone
+        if (forced > 1 && sample_count == 1 && !TargetIndependent()) {
+          static std::once_flag inexact;
+          std::call_once(inexact, [=] {
+            WARN("D3D11: forced sample count %u without targets rasterizes one sample for this draw", forced);
+          });
+        }
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
           return false;
@@ -5569,19 +5733,107 @@ public:
     if (GetManagedShader<PipelineStage::Geometry>() || state_.ShaderStages[PipelineStage::Hull].Shader)
       return false;
     auto VS = GetManagedShader<PipelineStage::Vertex>();
+    auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
     return is_adjacency_topology(state_.InputAssembler.Topology) || (VS && VS->reflection().CullDistances) ||
-           QuadLines();
+           QuadLines() || DiamondLines(rs) || BiasedTriangles(rs) || TargetIndependent();
   }
+
+  // the samples a pass without targets rasterizes: the forced count; where this GPU does not rasterize that, one for a
+  // target-independent rasterizer's draws (TargetIndependent), and for the others the GPU's pairs of D3D's
+  // (RasterSampleCount), or one past them (16)
+  uint32_t
+  ForcedPassSamples(IMTLD3D11RasterizerState *rs) {
+    uint32_t forced = std::max(1u, rs->ForcedSampleCount());
+    uint32_t raster = RasterSampleCount(device->GetMTLDevice(), forced);
+    return raster == forced ? forced : TargetIndependent() ? 1 : std::max(1u, raster);
+  }
+  // a pass without targets whose forced count this GPU does not rasterize: the samples it was begun with, 0 for any
+  // other pass (SwitchToRenderEncoder ends it for a draw that needs others)
+  uint32_t unrasterized_pass_samples_ = 0;
+
+  // a target-independent rasterizer's forced sample count (D3D11.3 3.5.6.2), 0 for none: over one, with render targets
+  // of one sample and no depth view, which Metal cannot rasterize, its pipelines rasterizing their targets' count, and
+  // without targets (3.5.6.4) one the GPU does not rasterize. Mullion has it for a vertex shader's triangles and points
+  // drawn by a pixel shader in solid fill, conservatively passed on by the mesh stage at one raster sample
+  // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+  uint32_t
+  TargetIndependent() {
+    auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+    uint32_t forced = rs->ForcedSampleCount();
+    if (forced <= 1 || rs->Wireframe() || state_.OutputMerger.DSV || state_.OutputMerger.SampleCount > 1 ||
+        !state_.ShaderStages[PipelineStage::Pixel].Shader || state_.ShaderStages[PipelineStage::Geometry].Shader ||
+        state_.ShaderStages[PipelineStage::Hull].Shader)
+      return 0;
+    bool targets = false;
+    for (unsigned i = 0; i < state_.OutputMerger.NumRTVs && i < std::size(state_.OutputMerger.RTVs); i++)
+      targets |= bool(state_.OutputMerger.RTVs[i]);
+    auto primitive = to_input_primitive(state_.InputAssembler.Topology);
+    bool unrasterized = RasterSampleCount(device->GetMTLDevice(), forced) < forced;
+    return (targets || unrasterized) && (primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_POINT)
+               ? forced
+               : 0;
+  }
+  // whether the current pipeline is a target-independent rasterizer's, whose mesh stage reads the viewports
+  bool forced_ = false;
 
   // the topology's lines are quadrilaterals, which the mesh stage makes (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
   bool
   QuadLines() {
     auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
     auto primitive = to_input_primitive(state_.InputAssembler.Topology);
-    return rs->QuadrilateralLines() && (primitive == D3D_PRIMITIVE_LINE || primitive == D3D_PRIMITIVE_LINE_ADJ);
+    return MultisampledLines(rs) && (primitive == D3D_PRIMITIVE_LINE || primitive == D3D_PRIMITIVE_LINE_ADJ);
   }
-  // whether the current pipeline draws lines as triangles, which the rasterizer state then takes as lines
+  // MultisampleEnable's quadrilateral lines, on a target of more than one sample: the rasterizer description's remarks
+  // give the line flags to multisampled targets, so a single sample's lines are aliased
+  bool
+  MultisampledLines(IMTLD3D11RasterizerState *rs) {
+    return rs->QuadrilateralLines() && std::max(state_.OutputMerger.SampleCount, rs->ForcedSampleCount()) > 1;
+  }
+  // whether the mesh stage gets lines or triangles: a geometry shader's emitted strips where they fit its mesh
+  // (`fits`, MTL_GEOMETRY_SHADER_REFLECTION), not after a tessellator nor with stream output, or the input's
+  std::pair<bool, bool>
+  MeshLinesOrTriangles(bool (*fits)(const MTL_GEOMETRY_SHADER_REFLECTION &)) {
+    if (auto GS = GetManagedShader<PipelineStage::Geometry>()) {
+      auto &gs = GS->reflection().GeometryShader;
+      if (!fits(gs) || state_.ShaderStages[PipelineStage::Hull].Shader || StreamOutputLayout())
+        return {false, false};
+      return {gs.OutputTopology == uint32_t(D3D_PRIMITIVE_TOPOLOGY_LINESTRIP),
+              gs.OutputTopology == uint32_t(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)};
+    }
+    auto primitive = to_input_primitive(state_.InputAssembler.Topology);
+    return {primitive == D3D_PRIMITIVE_LINE || primitive == D3D_PRIMITIVE_LINE_ADJ,
+            primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_TRIANGLE_ADJ};
+  }
+  // aliased lines, and wireframe triangles' edges, which the mesh stage passes on by the diamond rule
+  // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines): Metal's own lines break their ties and interpolate otherwise
+  bool
+  DiamondLines(IMTLD3D11RasterizerState *rs) {
+    // whose pixel shader tests the rule and writes the depth: one that forces early tests keeps Metal's lines
+    auto PS = GetManagedShader<PipelineStage::Pixel>();
+    if (!PS || PS->reflection().PixelShader.EarlyTests)
+      return false;
+    auto [lines, triangles] = MeshLinesOrTriangles([](auto &gs) { return bool(gs.DiamondFits); });
+    return (lines && !MultisampledLines(rs)) || (triangles && rs->Wireframe());
+  }
+  // whether the current pipeline draws lines as triangles, which the rasterizer state then takes as lines, and
+  // whether those are diamond lines, whose mesh stage reads the viewports (SM50_CONSERVATIVE_VIEWPORTS)
   bool quad_lines_ = false;
+  bool diamond_lines_ = false;
+  // a triangle's depth bias reaches the pixel shader's z only through a depth attachment in Metal: without a depth
+  // stencil view the mesh stage adds it (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias), where the pixel shader
+  // reads z
+  bool
+  BiasedTriangles(IMTLD3D11RasterizerState *rs) {
+    auto PS = GetManagedShader<PipelineStage::Pixel>();
+    if (!PS || !PS->reflection().PixelShader.PositionDepth || state_.OutputMerger.DSV || !rs->Biased() || rs->Wireframe())
+      return false;
+    return MeshLinesOrTriangles([](auto &gs) { return bool(gs.ConservativeFits); }).second;
+  }
+  bool biased_triangles_ = false;
+  // whether it rasterizes points or lines, and the depth bias Metal was last given: D24's constant with depth clip on
+  // moves the viewports' depth range (ToMetalDepthBias)
+  bool unbiased_ = false;
+  MetalDepthBias depth_bias_;
   // the pipeline's pixel shader blends a target itself, reading the blend factor after the depth ranges (ShaderBlend)
   bool shader_blend_ = false;
 
@@ -5659,6 +5911,12 @@ public:
     Desc.BlendState = state_.OutputMerger.BlendState ? state_.OutputMerger.BlendState : default_blend_state;
     Desc.DepthStencilFormat =
         state_.OutputMerger.DSV ? state_.OutputMerger.DSV->pixelFormat() : WMTPixelFormatInvalid;
+    Desc.DepthUnorm24 = false;
+    if (PS && PS->reflection().PixelShader.DepthOutput && state_.OutputMerger.DSV) {
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv;
+      state_.OutputMerger.DSV->GetDesc(&dsv);
+      Desc.DepthUnorm24 = DepthBiasFormatOf(dsv.Format) == DepthBiasFormat::Unorm24;
+    }
     Desc.TopologyClass = to_metal_primitive_topology(state_.InputAssembler.Topology);
     bool ds_enabled =
         (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
@@ -5680,13 +5938,13 @@ public:
     auto centered = [](auto &view) { return view && view->texture_->centered; };
     Desc.CenteredSamples = Desc.SingleRasterSample || centered(state_.OutputMerger.DSV) ||
                            std::any_of(state_.OutputMerger.RTVs, state_.OutputMerger.RTVs + Desc.NumColorAttachments, centered);
-    // the targets' samples, or the forced count's of a pass without targets, are pairs of D3D's (RasterSampleCount)
+    // the targets' samples, or a pass without targets' (ForcedPassSamples), are pairs of D3D's (RasterSampleCount)
     auto paired = [](auto &view) { return view && view->texture_->paired; };
-    uint32_t forced = rs->ForcedSampleCount();
+    uint32_t pass_samples = attached ? state_.OutputMerger.SampleCount : ForcedPassSamples(rs);
     Desc.PairedSamples = attached ? paired(state_.OutputMerger.DSV) ||
                                         std::any_of(state_.OutputMerger.RTVs,
                                                     state_.OutputMerger.RTVs + Desc.NumColorAttachments, paired)
-                                  : forced > 1 && RasterSampleCount(device->GetMTLDevice(), forced) < forced;
+                                  : pass_samples > 1 && pass_samples < rs->ForcedSampleCount();
     // a sample is kept where either of its two is
     if (Desc.PairedSamples && Desc.SampleMask != ~0u) {
       uint32_t kept = 0;
@@ -5695,12 +5953,13 @@ public:
       Desc.SampleMask = kept;
     }
     Desc.GSPassthrough = GS && !Desc.SOLayout ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
+    Desc.ForcedSamples = so_raster_pass_ || Desc.SOLayout || !Desc.PixelShader ? 0 : TargetIndependent();
     // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
     // where Metal would cut the primitive and run a pixel on the cut once for each piece. a geometry shader after
-    // tessellation still clips in Metal
+    // tessellation still clips in Metal. a target-independent rasterizer's shader clips the forced samples
     auto last = GS && Desc.GSPassthrough == ~0u ? GS : Desc.DomainShader ? Desc.DomainShader : Desc.VertexShader;
     Desc.ClipDistances = Desc.PixelShader && !(Desc.DomainShader && GS) &&
-                                 (Desc.PixelShader->reflection().UAVSlotMask ||
+                                 (Desc.ForcedSamples || Desc.PixelShader->reflection().UAVSlotMask ||
                                   Desc.PixelShader->reflection().PixelShader.HasCoverageInput)
                              ? last->reflection().ClipDistances
                              : 0;
@@ -5708,7 +5967,22 @@ public:
         !so_raster_pass_ && (PassesPrimitivesThrough() || (IndexedDraw && !state_.InputAssembler.IndexBuffer));
     Desc.InputPrimitive = !GS && (Desc.SOLayout || Desc.PassThrough) ? to_input_primitive(state_.InputAssembler.Topology) : 0;
     Desc.QuadLines = !GS && Desc.PassThrough && QuadLines();
-    if (std::exchange(quad_lines_, Desc.QuadLines) != Desc.QuadLines)
+    // or a geometry shader's emitted lines and wireframe triangles, and triangles to bias, but for a target-independent
+    // rasterizer's, whose conservative mesh stage leaves the bias to Metal (as D3D12's conservative pipelines)
+    Desc.DiamondLines = (GS || Desc.PassThrough) && DiamondLines(rs);
+    Desc.DepthBias = (GS || Desc.PassThrough) && !Desc.ForcedSamples && BiasedTriangles(rs);
+    // the mesh stage clips a diamond line by its distances
+    if (Desc.DiamondLines)
+      Desc.ClipDistances = 0;
+    bool quads_changed = std::exchange(quad_lines_, Desc.QuadLines) != Desc.QuadLines;
+    bool forced_changed = std::exchange(forced_, Desc.ForcedSamples != 0) != (Desc.ForcedSamples != 0);
+    bool diamonds_changed = std::exchange(diamond_lines_, Desc.DiamondLines) != Desc.DiamondLines;
+    bool bias_changed = std::exchange(biased_triangles_, Desc.DepthBias) != Desc.DepthBias;
+    // the rasterizer state of either is not the other's, nor are the viewports bound; and where the mesh stage biases,
+    // the viewports take no D24 offset (ToMetalDepthBias)
+    if (diamonds_changed || bias_changed)
+      dirty_state.set(DirtyState::Viewport);
+    if (quads_changed || forced_changed || diamonds_changed || bias_changed)
       dirty_state.set(DirtyState::RasterizerState);
     // which targets the pipeline's pixel shader blends itself (ShaderBlend)
     WMTRenderPipelineBlendInfo blend{};
@@ -5725,8 +5999,7 @@ public:
     }
     Desc.IndexBufferFormat = IndexFormat<IndexedDraw>();
     // a pass with no targets rasterizes the forced count, and its pipeline with it
-    Desc.SampleCount = attached ? state_.OutputMerger.SampleCount
-                                : std::max(1u, RasterSampleCount(device->GetMTLDevice(), rs->ForcedSampleCount()));
+    Desc.SampleCount = pass_samples;
   }
 
   // how a draw's vertices are numbered: by the bound index buffer's format, or not at all. the object stage of a
@@ -5741,6 +6014,28 @@ public:
       return state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? SM50_INDEX_BUFFER_FORMAT_UINT32
                                                                              : SM50_INDEX_BUFFER_FORMAT_UINT16;
     return SM50_INDEX_BUFFER_FORMAT_NONE;
+  }
+
+  // the pipelines the context took last, by their description's hash, in front of the device's cache: a draw that
+  // changes shaders or states among a few finds its pipeline without the cache's lock and table. the device keeps
+  // every pipeline it makes, and its description, for as long as it lives
+  struct RecentPipeline {
+    size_t hash = 0;
+    MTLCompiledGraphicsPipeline *pipeline = nullptr;
+  };
+  std::array<RecentPipeline, 64> recent_pipelines_{};
+
+  MTLCompiledGraphicsPipeline *
+  RecentGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC &desc) {
+    size_t hash = std::hash<MTL_GRAPHICS_PIPELINE_DESC>{}(desc);
+    auto &recent = recent_pipelines_[hash % recent_pipelines_.size()];
+    if (recent.pipeline && recent.hash == hash &&
+        std::equal_to<MTL_GRAPHICS_PIPELINE_DESC>{}(*recent.pipeline->description, desc))
+      return recent.pipeline;
+    MTLCompiledGraphicsPipeline *pipeline;
+    device->CreateGraphicsPipeline(&desc, &pipeline);
+    recent = {hash, pipeline};
+    return pipeline;
   }
 
   template <bool IndexedDraw>
@@ -5779,6 +6074,9 @@ public:
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
       enc.tess_parts = GraphicsPipeline.Parts;
+      render_encoder->so_count_pso = GraphicsPipeline.StreamOutputCount;
+      render_encoder->so_workloads = GraphicsPipeline.SOWorkloads;
+      render_encoder->so_workload_invocations = GraphicsPipeline.SOInvocations;
       // a pipeline that could not be built is no pipeline: the draws with it are left out
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
@@ -5837,6 +6135,7 @@ public:
       render_encoder->so_count_pso = GraphicsPipeline.StreamOutputCount;
       render_encoder->so_geometry_instances = GraphicsPipeline.GeometryInstances;
       render_encoder->geometry_mesh_instances = GraphicsPipeline.MeshInstances;
+      render_encoder->geometry_mesh_invocations = GraphicsPipeline.MeshInvocations ? GraphicsPipeline.MeshInvocations : 1;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
@@ -5887,12 +6186,10 @@ public:
       return DrawCallStatus::Invalid;
     }
 
-    MTLCompiledGraphicsPipeline *pipeline;
-
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
-    device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+    MTLCompiledGraphicsPipeline *pipeline = RecentGraphicsPipeline(pipelineDesc);
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       if (enc.pipelineStatisticsActive())
         enc.currentRenderEncoder()->statistics_separate_rasterization = false;
@@ -5921,6 +6218,35 @@ public:
   DrawCallStatus
   PreDraw() {
     PrepareShaderTextureUse(false);
+    // no boundary since the last draw: this one would count in its segment
+    if (OcclusionCounting() && !dirty_state.any(DirtyState::VisibilityQuery))
+      SplitVisibility();
+    // the depth bias Metal is given. points and lines take none (D3D11.3 15.10): those of the last stage that makes
+    // primitives, a geometry shader, the tessellator or the input assembler. D24's constant with depth clip on moves
+    // the viewports' depth range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for
+    // room. the depth target's format, which sets the bias's unit, changes only with a new pass
+    auto GS = GetManagedShader<PipelineStage::Geometry>(), HS = GetManagedShader<PipelineStage::Hull>();
+    uint32_t made = GS ? GS->reflection().OutputPrimitive : 0;
+    if (!made && HS)
+      made = HS->reflection().OutputPrimitive;
+    auto topology = to_metal_primitive_topology(state_.InputAssembler.Topology);
+    bool unbiased = made ? made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE
+                         : topology == WMTPrimitiveTopologyClassPoint || topology == WMTPrimitiveTopologyClassLine;
+    if (std::exchange(unbiased_, unbiased) != unbiased)
+      dirty_state.set(DirtyState::RasterizerState);
+    bool in_pass = cmdbuf_state == CommandBufferState::RenderEncoderActive ||
+                   cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+                   cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
+                   cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady;
+    if (!in_pass || dirty_state.any(DirtyState::RasterizerState)) {
+      auto state = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
+      if (state_.OutputMerger.DSV)
+        state_.OutputMerger.DSV->GetDesc(&dsv);
+      auto bias = state->DepthBias(DepthBiasFormatOf(dsv.Format), !unbiased);
+      if (std::exchange(depth_bias_, bias).offset != bias.offset)
+        dirty_state.set(DirtyState::Viewport);
+    }
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if ((dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||
@@ -5962,12 +6288,23 @@ public:
     if (dirty_state.any(DirtyState::RasterizerState)) {
       IMTLD3D11RasterizerState *state =
           state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
-      EmitST([state, lines = quad_lines_](ArgumentEncodingContext& enc) {
+      // where the mesh stage biases (diamond lines, biased triangles), Metal is given none: its bias reaches the pixel
+      // shader's z without a depth attachment too
+      EmitST([state, lines = quad_lines_ || diamond_lines_, clamped = diamond_lines_ || forced_,
+              bias =
+                  diamond_lines_ || biased_triangles_ ? MetalDepthBias{} : depth_bias_](ArgumentEncodingContext &enc) {
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setrasterizerstate>();
         cmd.type = WMTRenderCommandSetRasterizerState;
         state->SetupRasterizerState(cmd);
+        cmd.depth_bias = bias.bias;
+        cmd.scole_scale = bias.slope;
+        cmd.depth_bias_clamp = bias.clamp;
         if (lines)
           RasterizeAsLines(cmd);
+        // a diamond line's or a conservative rasterizer's mesh stage clips depth itself, and its quadrilateral's or
+        // hull's depth goes past the line's ends or the polygon's
+        if (clamped)
+          cmd.depth_clip_mode = WMTDepthClipModeClamp;
       });
     }
     if (dirty_state.any(DirtyState::BlendFactorAndStencilRef)) {
@@ -5993,11 +6330,13 @@ public:
         state_.Rasterizer.NumViewports ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1;
     float scale = 1;
     if (dirty_state.any(DirtyState::Viewport) && state_.Rasterizer.NumViewports) {
+      double offset = diamond_lines_ || biased_triangles_ ? 0 : depth_bias_.offset;
       auto viewports = AllocateCommandData<WMTViewport>(viewport_count);
       for (unsigned i = 0; i < viewport_count; i++) {
         auto &d3dViewport = state_.Rasterizer.viewports[i < state_.Rasterizer.NumViewports ? i : 0];
         viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
-                        d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+                        d3dViewport.Height,   double(d3dViewport.MinDepth) + offset,
+                        double(d3dViewport.MaxDepth) + offset};
       }
       scale = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
       pass_viewports_ += viewport_count;
@@ -6049,6 +6388,33 @@ public:
         }
       });
     }
+    // a target-independent rasterizer's mesh stage grows primitives by pixels of the viewport each chooses, clipping
+    // depth as the rasterizer state does and facing as it does (SM50_CONSERVATIVE_VIEWPORTS)
+    if (forced_ && dirty_state.any(DirtyState::Viewport, DirtyState::RasterizerState)) {
+      auto data = AllocateCommandData<SM50_CONSERVATIVE_VIEWPORTS>(1);
+      *data.data() = {};
+      for (unsigned i = 0; i < SM50_VIEWPORTS; i++) {
+        auto &d3dViewport = state_.Rasterizer.viewports[i < state_.Rasterizer.NumViewports ? i : 0];
+        auto &viewport = data.data()->viewports[i];
+        // with no viewport set, Metal's covers the pass
+        if (state_.Rasterizer.NumViewports)
+          viewport[0] = d3dViewport.TopLeftX, viewport[1] = d3dViewport.TopLeftY, viewport[2] = d3dViewport.Width,
+          viewport[3] = d3dViewport.Height;
+        else
+          viewport[2] = render_pass_width_, viewport[3] = render_pass_height_;
+      }
+      wmtcmd_render_setrasterizerstate rasterizer{};
+      current_rs->SetupRasterizerState(rasterizer);
+      data.data()->state[0] = rasterizer.depth_clip_mode == WMTDepthClipModeClip;
+      data.data()->state[1] = rasterizer.winding == WMTWindingCounterClockwise;
+      EmitST([data = std::move(data)](ArgumentEncodingContext &enc) {
+        auto &bytes = enc.encodeRenderCommand<wmtcmd_render_setbytes>();
+        bytes.type = WMTRenderCommandSetMeshBytes;
+        bytes.bytes.set(data.data());
+        bytes.length = data.span().size_bytes();
+        bytes.index = SM50_BINDING_INDEX_VIEWPORTS;
+      });
+    }
     if (dirty_state.any(DirtyState::Scissors)) {
       // Metal wants scissors within the pass
       auto render_target_width = render_pass_width_, render_target_height = render_pass_height_;
@@ -6057,21 +6423,20 @@ public:
         if (i >= state_.Rasterizer.NumViewports || (allow_scissor && i >= state_.Rasterizer.NumScissorRects)) {
           scissors[i] = {0, 0, 0, 0};
         } else {
-          // a viewport scissors to the pixels its floored extents hold (D3D11.3 15.6.1)
+          // a viewport scissors to the pixels its floored extents hold (D3D11.3 15.6.1), and before feature level
+          // 11_0 to the pixels whose centers it holds: Windows draws the last column of a viewport at x -0.4 there and
+          // not from 11_0 (Wine's test_negative_viewports)
           auto &viewport = state_.Rasterizer.viewports[i];
+          auto edge = [floored = floored_viewports_](float x) { return LONG(floored ? std::floor(x) : std::ceil(x - 0.5f)); };
           D3D11_RECT d3d_rect = allow_scissor ? state_.Rasterizer.scissor_rects[i]
                                               : D3D11_RECT{0, 0, LONG(render_target_width), LONG(render_target_height)};
-          LONG left =
-              std::clamp(std::max(d3d_rect.left, LONG(std::floor(viewport.TopLeftX))), (LONG)0, (LONG)render_target_width);
-          LONG top =
-              std::clamp(std::max(d3d_rect.top, LONG(std::floor(viewport.TopLeftY))), (LONG)0, (LONG)render_target_height);
+          LONG left = std::clamp(std::max(d3d_rect.left, edge(viewport.TopLeftX)), (LONG)0, (LONG)render_target_width);
+          LONG top = std::clamp(std::max(d3d_rect.top, edge(viewport.TopLeftY)), (LONG)0, (LONG)render_target_height);
           LONG right = std::clamp(
-              std::min(d3d_rect.right, LONG(std::floor(viewport.TopLeftX + viewport.Width))), left,
-              (LONG)render_target_width
+              std::min(d3d_rect.right, edge(viewport.TopLeftX + viewport.Width)), left, (LONG)render_target_width
           );
           LONG bottom = std::clamp(
-              std::min(d3d_rect.bottom, LONG(std::floor(viewport.TopLeftY + viewport.Height))), top,
-              (LONG)render_target_height
+              std::min(d3d_rect.bottom, edge(viewport.TopLeftY + viewport.Height)), top, (LONG)render_target_height
           );
           scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
         }
@@ -6083,6 +6448,46 @@ public:
         cmd.scissor_rects.set(scissors.data());
         cmd.rect_count = scissors.size();
         enc.currentRenderEncoder()->scissors += scissors.size();
+      });
+    }
+    // a diamond line's mesh stage clips, snaps and faces its lines in the window of the viewport each chooses, as the
+    // rasterizer state clips depth, faces and culls, and biases triangles as it does (SM50_CONSERVATIVE_VIEWPORTS)
+    if ((diamond_lines_ || biased_triangles_) &&
+        (dirty_state.any(DirtyState::Viewport) || dirty_state.any(DirtyState::RasterizerState))) {
+      constexpr size_t words = sizeof(SM50_CONSERVATIVE_VIEWPORTS) / sizeof(float);
+      auto data = AllocateCommandData<float>(words);
+      SM50_CONSERVATIVE_VIEWPORTS viewports{};
+      for (unsigned i = 0; i < SM50_VIEWPORTS; i++) {
+        auto &v = state_.Rasterizer.viewports[i < state_.Rasterizer.NumViewports ? i : 0];
+        // with no viewport set, Metal's covers the pass
+        viewports.viewports[i][0] = state_.Rasterizer.NumViewports ? v.TopLeftX : 0;
+        viewports.viewports[i][1] = state_.Rasterizer.NumViewports ? v.TopLeftY : 0;
+        viewports.viewports[i][2] = state_.Rasterizer.NumViewports ? v.Width : render_pass_width_;
+        viewports.viewports[i][3] = state_.Rasterizer.NumViewports ? v.Height : render_pass_height_;
+        viewports.depths[i][0] = state_.Rasterizer.NumViewports ? v.MinDepth : 0;
+        viewports.depths[i][1] = state_.Rasterizer.NumViewports ? v.MaxDepth : 1;
+      }
+      wmtcmd_render_setrasterizerstate rs{};
+      current_rs->SetupRasterizerState(rs);
+      viewports.state[0] = rs.depth_clip_mode == WMTDepthClipModeClip;
+      viewports.state[1] = rs.winding == WMTWindingCounterClockwise;
+      viewports.state[2] = rs.cull_mode == WMTCullModeFront ? 1 : rs.cull_mode == WMTCullModeBack ? 2 : 0;
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
+      if (state_.OutputMerger.DSV)
+        state_.OutputMerger.DSV->GetDesc(&dsv);
+      // Direct3D's own bias: Metal's (DepthBias) is fitted to a depth attachment's format
+      D3D11_RASTERIZER_DESC desc;
+      current_rs->GetDesc(&desc);
+      viewports.bias[0] = float(desc.DepthBias), viewports.bias[1] = desc.SlopeScaledDepthBias;
+      viewports.bias[2] = desc.DepthBiasClamp;
+      viewports.bias[3] = DepthBiasUnit(dsv.Format);
+      memcpy(data.data(), &viewports, sizeof(viewports));
+      EmitST([data = std::move(data)](ArgumentEncodingContext &enc) {
+        auto &bytes = enc.encodeRenderCommand<wmtcmd_render_setbytes>();
+        bytes.type = WMTRenderCommandSetMeshBytes;
+        bytes.bytes.set(data.data());
+        bytes.length = data.span().size_bytes();
+        bytes.index = SM50_BINDING_INDEX_VIEWPORTS;
       });
     }
     dirty_state.clrAll();
@@ -6291,6 +6696,8 @@ protected:
   MTLD3D11ContextExt<ContextInternalState> ext_;
   uint64_t max_object_threadgroups_;
   uint64_t mesh_bytes_per_draw_;
+  // whether a viewport's corners are floored for its scissor, as from feature level 11_0 (PreDraw)
+  bool floored_viewports_;
 
 public:
   MTLD3D11DeviceContextImplBase(MTLD3D11Device *pDevice, ContextInternalState &ctx_state, ContextInternalState::device_mutex_t &mutex) :
@@ -6312,6 +6719,7 @@ public:
 
     max_object_threadgroups_ = m_parent->GetMullionDevice().maxObjectThreadgroups();
     mesh_bytes_per_draw_ = MeshBytesPerDraw(m_parent->GetMullionDevice().device());
+    floored_viewports_ = pDevice->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0;
   }
 };
 
@@ -6329,6 +6737,8 @@ class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
     uint32_t input_height;
     uint32_t output_width;
     uint32_t output_height;
+    uint32_t pass_width;
+    uint32_t pass_height;
     Rc<TemporalScaler> scaler;
     Rc<Texture> mv_downscaled;
   };
@@ -6357,11 +6767,23 @@ public:
     if (pDesc->ExposureTexture && !(exposure = static_cast<D3D11ResourceCommon *>(pDesc->ExposureTexture)->texture()))
       return;
 
-    WMTPixelFormat motion_vector_format = MotionVectorFormat(motion_vector->pixelFormat());
-    if (motion_vector_format == WMTPixelFormatInvalid) {
-      ERR("TemporalUpscale: invalid motion vector format ", motion_vector->pixelFormat());
+    auto motion_pixel = motion_vector->pixelFormat();
+    WMTPixelFormat motion_vector_format = MotionVectorFormat(motion_pixel);
+    // DLSS reads motion vectors through their format ("DLSS uses formatted reads so should handle most input buffer
+    // formats", DLSS Programming Guide 3.3): those in one MetalFX does not take, which a shader reads as floats, are
+    // read so by the pass below, as Direct3D 12's upscale reads them
+    bool formatted = motion_vector_format == WMTPixelFormatInvalid && !IsIntegerFormat(motion_pixel) &&
+                     !DepthStencilPlanarFlags(motion_pixel);
+    if (motion_vector_format == WMTPixelFormatInvalid && !formatted) {
+      ERR("TemporalUpscale: motion vectors of format ", motion_pixel, " are not supported");
       return;
     }
+    // the pass writes the scaler's motion vectors as 32-bit floats in pixels: at the input resolution from those at the
+    // output's, or as many as it reads where they are at the input's already
+    bool motion_pass = pDesc->MotionVectorInDisplayRes || formatted;
+    WMTPixelFormat scaler_motion_format = motion_pass ? WMTPixelFormatRG32Float : motion_vector_format;
+    uint32_t pass_width = !motion_pass ? 0 : pDesc->MotionVectorInDisplayRes ? input->width() : motion_vector->width(),
+             pass_height = !motion_pass ? 0 : pDesc->MotionVectorInDisplayRes ? input->height() : motion_vector->height();
 
     Rc<TemporalScaler> scaler;
     Rc<Texture> mv_downscaled;
@@ -6376,7 +6798,8 @@ public:
       if(input->pixelFormat() != entry.color_pixel_format) continue;
       if(output->pixelFormat() != entry.output_pixel_format) continue;
       if(depth->pixelFormat() != entry.depth_pixel_format) continue;
-      if(motion_vector_format != entry.motion_vector_pixel_format) continue;
+      if(scaler_motion_format != entry.motion_vector_pixel_format) continue;
+      if(pass_width != entry.pass_width || pass_height != entry.pass_height) continue;
 
       scaler = entry.scaler;
       mv_downscaled = entry.mv_downscaled;
@@ -6388,12 +6811,14 @@ public:
       scaler_entry.color_pixel_format = input->pixelFormat();
       scaler_entry.output_pixel_format = output->pixelFormat();
       scaler_entry.depth_pixel_format = depth->pixelFormat();
-      scaler_entry.motion_vector_pixel_format = motion_vector_format;
+      scaler_entry.motion_vector_pixel_format = scaler_motion_format;
+      scaler_entry.pass_width = pass_width;
+      scaler_entry.pass_height = pass_height;
       WMTFXTemporalScalerInfo info{};
       info.color_format = scaler_entry.color_pixel_format;
       info.output_format = scaler_entry.output_pixel_format;
       info.depth_format = scaler_entry.depth_pixel_format;
-      info.motion_format = motion_vector_format;
+      info.motion_format = scaler_motion_format;
       scaler_entry.auto_exposure = pDesc->AutoExposure;
       scaler_entry.jittered = pDesc->MotionVectorJittered;
       info.jittered_motion_vectors = scaler_entry.jittered;
@@ -6407,16 +6832,18 @@ public:
       info.output_width = scaler_entry.output_width;
       info.output_height = scaler_entry.output_height;
       info.input_content_properties_enabled = true;
-      info.input_content_min_scale = 1.0f;
-      info.input_content_max_scale =  3.0f;
+      // the scales MetalFX takes on the device, of which DLSS's optimal settings choose the render size (nvngx)
+      auto support = ctx_->device->GetMTLDevice().temporalScalerSupport();
+      info.input_content_min_scale = support.input_content_min_scale;
+      info.input_content_max_scale = support.input_content_max_scale;
       // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
       // the same image (MTLFXTemporalScalerDescriptor, requiresSynchronousInitialization)
       info.requires_synchronous_initialization = false;
       scaler_entry.scaler = new TemporalScaler(ctx_->device->GetMTLDevice(), info);
-      if (pDesc->MotionVectorInDisplayRes) {
+      if (motion_pass) {
         WMTTextureInfo tex_info{};
-        tex_info.width = scaler_entry.input_width;
-        tex_info.height = scaler_entry.input_height;
+        tex_info.width = pass_width;
+        tex_info.height = pass_height;
         tex_info.depth = 1;
         tex_info.array_length = 1;
         tex_info.mipmap_level_count = 1;
@@ -6438,12 +6865,13 @@ public:
     }
 
     // made before the textures' use, which moves a texture the view casts (Texture::deferFormatView)
-    if (!ctx_->device->PrepareFormatView(motion_vector.ptr(), motion_vector_format)) {
-      ERR("TemporalUpscale: out of memory for a motion vector view of ", motion_vector_format);
+    auto view_format = formatted ? motion_pixel : motion_vector_format;
+    if (!ctx_->device->PrepareFormatView(motion_vector.ptr(), view_format)) {
+      ERR("TemporalUpscale: out of memory for a motion vector view of ", view_format);
       return;
     }
     auto mv_view = motion_vector->createView(
-        {.format = motion_vector_format,
+        {.format = view_format,
          .type = WMTTextureType2D,
          .firstMiplevel = 0,
          .miplevelCount = 1,
@@ -6476,7 +6904,7 @@ public:
                           pDesc->JitterOffsetY,
                           pDesc->PreExposure,
                       },
-                  mv_view, mv_downscaled = std::move(mv_downscaled)
+                  mv_view, mv_downscaled = std::move(mv_downscaled), display = bool(pDesc->MotionVectorInDisplayRes)
                 ](ArgumentEncodingContext &enc) mutable {
       auto &scaler_info = enc.currentFrameStatistics().last_scaler_info;
       scaler_info.type = ScalerType::Temporal;
@@ -6486,16 +6914,16 @@ public:
       scaler_info.output_width = output->width();
       scaler_info.output_height = output->height();
 
-      scaler_info.motion_vector_highres = mv_downscaled != nullptr;
+      scaler_info.motion_vector_highres = display;
 
-      if (scaler_info.motion_vector_highres) {
+      if (mv_downscaled) {
         enc.mv_scale_cmd.dispatch(
-            motion_vector, mv_view, mv_downscaled, 0, props.motion_vector_scale_x, props.motion_vector_scale_y
+            motion_vector, mv_view, mv_downscaled, mv_downscaled->fullView, props.motion_vector_scale_x, props.motion_vector_scale_y
         );
         WMTFXTemporalScalerProps new_props = props;
         new_props.motion_vector_scale_x = 1.0;
         new_props.motion_vector_scale_y = 1.0;
-        enc.upscaleTemporal(input, output, depth, mv_downscaled, 0, exposure, scaler, new_props);
+        enc.upscaleTemporal(input, output, depth, mv_downscaled, mv_downscaled->fullView, exposure, scaler, new_props);
       } else {
         enc.upscaleTemporal(input, output, depth, motion_vector, mv_view, exposure, scaler, props);
       }
@@ -6523,6 +6951,15 @@ public:
       if (FeatureSupportDataSize != sizeof(BOOL))
         return E_INVALIDARG;
       *reinterpret_cast<BOOL *>(pFeatureSupportData) = ctx_->device->GetMTLDevice().supportsFXTemporalScaler();
+      return S_OK;
+    }
+    case MTL_FEATURE_METALFX_TEMPORAL_SCALES: {
+      if (FeatureSupportDataSize != sizeof(MTL_FEATURE_METALFX_TEMPORAL_SCALES_DATA))
+        return E_INVALIDARG;
+      auto support = ctx_->device->GetMTLDevice().temporalScalerSupport();
+      *reinterpret_cast<MTL_FEATURE_METALFX_TEMPORAL_SCALES_DATA *>(pFeatureSupportData) = {
+          support.input_content_min_scale, support.input_content_max_scale
+      };
       return S_OK;
     }
     }

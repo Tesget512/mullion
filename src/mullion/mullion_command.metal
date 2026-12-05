@@ -48,6 +48,12 @@ static void add_count(device ulong &count, ulong value) {
   count.invocations = count.threads * arguments[0] * arguments[1] * arguments[2];
 }
 
+// a pass's draw statistics counters, all at zero before it runs (MTLD3D12CommandAllocatorImpl::FinishStatistics)
+[[kernel]] void zero_pipeline_statistics(device PipelineStatisticsResult *results [[buffer(0)]],
+                                         uint index [[thread_position_in_grid]]) {
+  results[index] = {};
+}
+
 [[vertex]] void pipeline_statistics_draw(constant PipelineStatisticsDraw &draw
                                          [[buffer(kCustomBufferArgumentIndex0)]]) {
   auto result = reinterpret_cast<device PipelineStatisticsResult *>(draw.result);
@@ -385,6 +391,35 @@ struct stencil_out {
   return {resolve<uint4>(src, position, sample, args).x};
 }
 
+// a texture of planes stands for a multisample one shaders write (SM 6.7's writable MSAA textures): a 2D array of a
+// layer per slice and sample, slice * samples + sample. Metal's sample k is D3D's k << shift: where Metal has half of
+// D3D's samples, each of Metal's stands for two (RasterSampleCount). both copy bits, through unsigned views of the
+// texel's size
+struct planes_arguments {
+  uint samples;
+  uint shift;
+  uint first_slice;
+};
+
+// the planes into the multisample texture: a draw of an instance per slice, a fragment per sample
+[[fragment]] uint4 fs_planes_to_samples(
+  float4 position [[position]], uint sample [[sample_id]], uint slice [[render_target_array_index]],
+  texture2d_array<uint> planes [[texture(0)]], constant planes_arguments &args [[buffer(kCustomBufferArgumentIndex0)]]
+) {
+  return planes.read(uint2(position.xy), (args.first_slice + slice) * args.samples + (sample << args.shift));
+}
+
+// the multisample texture into the planes: a thread per texel of each plane of the view's slices
+[[kernel]] void cs_samples_to_planes(
+  texture2d_ms_array<uint> samples [[texture(0)]], texture2d_array<uint, access::write> planes [[texture(1)]],
+  constant planes_arguments &args [[buffer(0)]], uint3 at [[thread_position_in_grid]]
+) {
+  if (at.x >= planes.get_width() || at.y >= planes.get_height())
+    return;
+  uint slice = at.z / args.samples, sample = at.z % args.samples;
+  planes.write(samples.read(at.xy, slice, sample >> args.shift), at.xy, (args.first_slice + slice) * args.samples + sample);
+}
+
 struct present_data {
   float4 position [[position]];
   float2 uv [[user(coord)]];
@@ -651,6 +686,12 @@ struct MullionGSDispatchMarshal {
   device ulong* omitted;
   device uint2* origins_out;
   uint parts;
+  // a tessellated draw's (control_points not 0): its grid is its instances' patch groups, its object threadgroups
+  // `parts` each (ts_draw_arguments_marshal), one dispatch; its stream output's object threadgroups have so_workloads
+  // workloads, each of so_invocations (SM50StreamOutputTessellationScratch)
+  uint control_points;
+  uint patch_per_group;
+  uint so_workloads;
 };
 
 [[vertex]] void gs_draw_arguments_marshal(
@@ -661,19 +702,30 @@ struct MullionGSDispatchMarshal {
   for(;;) {
     constant MullionGSDispatchMarshal& task = tasks[index];
 
-    uint x = task.draw_arguments.x / task.vertex_count_per_warp + (task.draw_arguments.x % task.vertex_count_per_warp != 0);
+    uint patches = task.control_points ? task.draw_arguments.x / task.control_points : 0;
+    uint x = task.control_points
+                 ? patches / task.patch_per_group + (patches % task.patch_per_group != 0)
+                 : task.draw_arguments.x / task.vertex_count_per_warp + (task.draw_arguments.x % task.vertex_count_per_warp != 0);
     uint y = task.draw_arguments.y;
     ulong object_groups = (ulong)x * y;
+    uint dispatches = task.control_points ? 1 : task.parts;
     // parts of at most max_object_threadgroups, as draw_geometry_parts makes them: whole instances at a time where one
     // fits, otherwise parts of one instance. a draw with more parts than were encoded is left out
     ulong cap = max(task.max_object_threadgroups, 1ul);
     uint width = x <= cap ? x : (uint)cap;
     uint height = x <= cap ? (uint)min(cap / max(x, 1u), (ulong)max(y, 1u)) : 1;
     ulong columns = width ? ((ulong)x + width - 1) / width : 0, rows = ((ulong)y + height - 1) / height;
-    bool runs = x && y && columns * rows <= task.parts;
+    bool runs = x && y && (task.control_points ? object_groups * task.parts <= task.max_object_threadgroups
+                                               : columns * rows <= task.parts);
     if (x && y && !runs)
       *task.omitted = max(*task.omitted, object_groups);
-    for (uint part = 0; part < task.parts; part++) {
+    if (task.control_points) {
+      device MullionDispatchArguments& out = task.dispatch_arguments_out[0];
+      out.x = runs ? x : 0;
+      out.y = runs ? y : 0;
+      out.z = runs ? task.parts : 0;
+    }
+    for (uint part = 0; !task.control_points && part < task.parts; part++) {
       device MullionDispatchArguments& out = task.dispatch_arguments_out[part];
       uint2 origin = runs && part < columns * rows ? uint2(part % columns * width, part / columns * height) : uint2(0);
       bool used = runs && part < columns * rows;
@@ -690,11 +742,12 @@ struct MullionGSDispatchMarshal {
     // are written before they are read, the rest starts at zero. a draw it has no room for does not run, and leaves
     // what the encoder's draws needed with it
     if (task.so_targets && output.x) {
-      ulong groups = (ulong)output.x * output.y, zeroed = 32 + 16 * (groups + ((groups + 1023) >> 10));
-      ulong need = (zeroed + 16 * groups * task.so_invocations + 15) & ~15ul;
+      ulong groups = (ulong)output.x * output.y,
+            zeroed = 32 + 16 * (groups + ((groups + 1023) >> 10) + groups * task.so_workloads);
+      ulong need = (zeroed + 16 * groups * max(task.so_workloads, 1u) * task.so_invocations + 15) & ~15ul;
       if (so_used + need > task.so_scratch_size) {
         *task.so_overflow = max(*task.so_overflow, so_used + need);
-        for (uint part = 0; part < task.parts; part++) {
+        for (uint part = 0; part < dispatches; part++) {
           task.dispatch_arguments_out[part].x = 0;
           task.dispatch_arguments_out[part].y = 0;
           task.dispatch_arguments_out[part].z = 0;
@@ -1697,178 +1750,4 @@ struct DepthBounds {
     kept |= uint(z >= bounds.range.x && z <= bounds.range.y) << s;
   }
   samples[pos.y * bounds.pitch + pos.x] = kept;
-}
-
-// the compute tessellator (TessellationPass): the library the domain stages link, here for the work before a pass
-#include "../airconv/shaders/air_tessellation.metal"
-
-static uint tessellation_draw(device const TessellationDraw *draws, uint count, uint patch) {
-  // the last draw whose patches start at or before `patch`
-  uint low = 0, high = count;
-  while (high - low > 1) {
-    uint middle = (low + high) / 2;
-    if (draws[middle].first <= patch)
-      low = middle;
-    else
-      high = middle;
-  }
-  return low;
-}
-
-// the pass's patch `patch` of `draw`, made from its factors; false if they cull it
-static bool tessellation_patch(device const uint *heap, TessellationDraw draw, uint patch, thread tri_patch &made) {
-  device const float *f = (device const float *)(heap + draw.factors) + 4 * (patch - draw.first);
-  return make_patch(made, partitioning(draw.kind >> 1 & 3), f[0], f[1], f[2], f[3]);
-}
-
-static bool tessellation_patch(device const uint *heap, TessellationDraw draw, uint patch, thread quad_patch &made) {
-  device const float *f = (device const float *)(heap + draw.factors) + 6 * (patch - draw.first);
-  return make_patch(made, partitioning(draw.kind >> 1 & 3), f[0], f[1], f[2], f[3], f[4], f[5]);
-}
-
-template <typename Patch>
-static tess_counts tessellation_counts(device const uint *heap, TessellationDraw draw, uint patch) {
-  Patch made;
-  return tessellation_patch(heap, draw, patch, made) ? counts(made) : tess_counts{0, 0, 0};
-}
-
-// each patch's frames, points and triangles
-[[kernel]] void tessellation_count(
-    device uint *heap [[buffer(0)]],
-    device const TessellationPass &pass [[buffer(1)]],
-    uint patch [[thread_position_in_grid]]
-) {
-  if (patch >= pass.patches)
-    return;
-  device const TessellationDraw *draws = (device const TessellationDraw *)(heap + pass.draws);
-  TessellationDraw draw = draws[tessellation_draw(draws, pass.draw_count, patch)];
-  tess_counts c = draw.kind & 1 ? tessellation_counts<quad_patch>(heap, draw, patch)
-                                      : tessellation_counts<tri_patch>(heap, draw, patch);
-  device uint *out = heap + pass.counts + 3 * patch;
-  out[0] = c.frames;
-  out[1] = c.points;
-  out[2] = c.triangles;
-}
-
-// one threadgroup: the counts' exclusive sums, in the patches' order (D3D's primitive order holds), and the totals
-// after them; then each draw's arguments. a draw is drawn here if the arena has room for it and every draw before it,
-// else by its mesh draw
-[[kernel]] void tessellation_scan(
-    device uint *heap [[buffer(0)]],
-    device TessellationPass &pass [[buffer(1)]],
-    uint thread_index [[thread_position_in_threadgroup]],
-    uint threads [[threads_per_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint width [[threads_per_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]],
-    uint simds [[simdgroups_per_threadgroup]]
-) {
-  threadgroup uint sums[32][3];
-  threadgroup uint carry[3];
-  if (thread_index < 3)
-    carry[thread_index] = 0;
-  device uint *counts = heap + pass.counts;
-  for (uint first = 0; first < pass.patches; first += threads) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint patch = first + thread_index;
-    uint own[3], before[3];
-    for (uint k = 0; k < 3; k++) {
-      own[k] = patch < pass.patches ? counts[3 * patch + k] : 0;
-      before[k] = simd_prefix_exclusive_sum(own[k]);
-      if (lane == width - 1)
-        sums[simd][k] = before[k] + own[k];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint k = 0; k < 3; k++) {
-      uint at = carry[k];
-      for (uint s = 0; s < simd; s++)
-        at += sums[s][k];
-      if (patch < pass.patches)
-        counts[3 * patch + k] = at + before[k];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (thread_index < 3)
-      for (uint s = 0; s < simds; s++)
-        carry[thread_index] += sums[s][thread_index];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  if (thread_index < 3)
-    counts[3 * pass.patches + thread_index] = carry[thread_index];
-  threadgroup_barrier(mem_flags::mem_device);
-
-  // the draws: those whose points and indices end within the arena
-  device TessellationDraw *draws = (device TessellationDraw *)(heap + pass.draws);
-  for (uint d = thread_index; d < pass.draw_count; d += threads) {
-    TessellationDraw draw = draws[d];
-    device const uint *start = counts + 3 * draw.first, *end = counts + 3 * (draw.first + draw.patches);
-    // triangles against the room's whole ones: three times a pass's triangles may not fit in 32 bits
-    bool fits = end[1] <= pass.point_room && end[2] <= pass.index_room / 3;
-    device uint *arguments = heap + draw.arguments;
-    arguments[0] = fits ? 3 * (end[2] - start[2]) : 0;
-    arguments[1] = 1;
-    arguments[2] = 3 * start[2];
-    arguments[3] = 0;
-    arguments[4] = 0;
-    if (draw.fallback)
-      heap[draw.fallback] = fits ? 0 : heap[draw.source];
-  }
-  if (thread_index == 0) {
-    // the frames of the patches before the first draw that does not fit
-    uint fit = pass.patches;
-    for (uint d = 0; d < pass.draw_count; d++) {
-      device const uint *end = counts + 3 * (draws[d].first + draws[d].patches);
-      if (end[1] > pass.point_room || end[2] > pass.index_room / 3) {
-        fit = draws[d].first;
-        break;
-      }
-    }
-    pass.frames = counts[3 * fit];
-    pass.emit_groups[0] = (pass.frames + kTessellationThreads - 1) / kTessellationThreads;
-    pass.emit_groups[1] = 1;
-    pass.emit_groups[2] = 1;
-    pass.need_points = counts[3 * pass.patches + 1];
-    pass.need_indices = 3 * min(counts[3 * pass.patches + 2], 0xffffffffu / 3);
-  }
-}
-
-template <typename Patch>
-static void tessellation_emit_frame(
-    device uint *heap, device const TessellationPass &pass, TessellationDraw draw, uint patch, int frame
-) {
-  Patch made;
-  if (!tessellation_patch(heap, draw, patch, made))
-    return;
-  device const uint *at = heap + pass.counts + 3 * patch;
-  // points numbered from the heap's start, where the pass's vertex functions read them
-  emit_frame(
-      made, frame, patch - draw.first, (device tess_point *)heap, heap + pass.indices + 3 * at[2],
-      pass.points / 3 + at[1], draw.kind >> 3 & 1 ? 3 : 0
-  );
-}
-
-// a thread a frame, of the patches the arena has room for (the dispatch rounds up past them): its points and triangles
-[[kernel]] void tessellation_emit(
-    device uint *heap [[buffer(0)]],
-    device const TessellationPass &pass [[buffer(1)]],
-    uint frame [[thread_position_in_grid]]
-) {
-  device const uint *counts = heap + pass.counts;
-  // the last patch whose frames start at or before this one (patches without frames start where the next does)
-  uint low = 0, high = pass.patches;
-  if (frame >= pass.frames)
-    return;
-  while (high - low > 1) {
-    uint middle = (low + high) / 2;
-    if (counts[3 * middle] <= frame)
-      low = middle;
-    else
-      high = middle;
-  }
-  device const TessellationDraw *draws = (device const TessellationDraw *)(heap + pass.draws);
-  TessellationDraw draw = draws[tessellation_draw(draws, pass.draw_count, low)];
-  int own = frame - counts[3 * low];
-  if (draw.kind & 1)
-    tessellation_emit_frame<quad_patch>(heap, pass, draw, low, own);
-  else
-    tessellation_emit_frame<tri_patch>(heap, pass, draw, low, own);
 }

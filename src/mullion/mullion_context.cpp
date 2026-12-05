@@ -22,6 +22,7 @@
 #include "mullion_deptrack.hpp"
 #include "mullion_format.hpp"
 #include "mullion_query.hpp"
+#include "mullion_tessellation_templates.hpp"
 #include "mullion_presenter.hpp"
 #include "wsi_platform.hpp"
 #include <bit>
@@ -152,15 +153,47 @@ ArgumentEncodingContext::indirectGeometryBound(uint32_t invocations) {
   return bound;
 }
 
+void
+ArgumentEncodingContext::encodeTessellationTemplates() {
+  if (!tessellation_templates_) {
+    auto &words = TessellationTemplates();
+    WMTBufferInfo info{words.size() * sizeof(uint32_t), WMTResourceStorageModeShared};
+    if (!(tessellation_templates_ = device_.newBuffer(info)))
+      return;
+    memcpy(info.memory.get(), words.data(), info.length);
+  }
+  auto encoder = currentEncoder();
+  if (tessellation_templates_encoder_ == encoder->id)
+    return;
+  tessellation_templates_encoder_ = encoder->id;
+  auto &use = encodeRenderCommand<wmtcmd_render_useresource>();
+  use.type = WMTRenderCommandUseResource;
+  use.resource = tessellation_templates_;
+  use.usage = WMTResourceUsageRead;
+  use.stages = WMTRenderStages(WMTRenderStageObject | WMTRenderStageMesh);
+  for (auto type : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer}) {
+    auto &cmd = encodeRenderCommand<wmtcmd_render_setbuffer>();
+    cmd.type = type;
+    cmd.buffer = tessellation_templates_;
+    cmd.offset = 0;
+    cmd.index = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES;
+  }
+}
+
 std::pair<uint64_t, uint64_t>
-ArgumentEncodingContext::encodeStreamOutputTargets(uint32_t warps, uint32_t instances, uint32_t invocations) {
-  // the scratch area (SM50_STREAM_OUTPUT_TARGETS). an indirect draw's (no `warps`) is the GS dispatch marshal's to give
+ArgumentEncodingContext::encodeStreamOutputTargets(
+    uint32_t warps, uint32_t instances, uint32_t invocations, uint32_t workloads
+) {
+  // the scratch area (SM50_STREAM_OUTPUT_TARGETS). an indirect draw's (no `warps`) is the GS dispatch marshal's to give.
+  // a tessellated draw's counts are written before they are read
   uint64_t groups = uint64_t(warps) * instances;
-  size_t scratch_bytes = warps ? SM50StreamOutputScratch(groups, invocations) : 0;
+  size_t scratch_bytes = !warps      ? 0
+                         : workloads ? SM50StreamOutputTessellationScratch(groups, workloads, invocations)
+                                     : SM50StreamOutputScratch(groups, invocations);
   auto [mapped, buffer, offset, address] =
       queue_.AllocateAddressedArgumentBuffer(seq_id_, sizeof(SM50_STREAM_OUTPUT_TARGETS) + scratch_bytes);
   auto targets = new (mapped) SM50_STREAM_OUTPUT_TARGETS{};
-  memset(targets + 1, 0, scratch_bytes);
+  memset(targets + 1, 0, warps && workloads ? SM50StreamOutputTessellationZeroed(groups, workloads) : scratch_bytes);
   targets->scratch = warps ? address + sizeof(*targets) : 0;
   auto encoder = currentRenderEncoder();
   // an indirect draw's scratch is in the context's area, which the encoder's first such draw grows by what an earlier
@@ -577,7 +610,8 @@ ArgumentEncodingContext::clearColor(
   encoder_info->clear_dsv = 0;
   encoder_info->color = color;
   encoder_info->depth_plane = depthPlane;
-  SanitizeRTVClearColor(texture->pixelFormat(viewId), encoder_info->color);
+  encoder_info->format = texture->pixelFormat(viewId);
+  SanitizeRTVClearColor(encoder_info->format, encoder_info->color);
   encoder_info->array_length = arrayLength;
   encoder_info->width = texture->width();
   encoder_info->height = texture->height();
@@ -917,6 +951,10 @@ ArgumentEncodingContext::endVisibilityResultQuery(Rc<VisibilityResultQuery> &&qu
     std::erase_if(pipeline_queries_, [&](auto &active) { return active.ptr() == query.ptr(); });
   assert(active_visibility_query_count_);
   active_visibility_query_count_--;
+}
+void
+ArgumentEncodingContext::splitVisibilityResult() {
+  vro_state_.getNextReadOffset();
 }
 
 void ArgumentEncodingContext::countPipelineStatistics(uint64_t vertices, uint64_t instances,
@@ -1259,6 +1297,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         assert(readbacks.visibility);
         render_pass_info.visibility_buffer =
             readbacks.visibility->visibility_result_windows[data->visibility_result_window];
+        // Apple7 loses counts a large pass stores; adding keeps them, and a window starts at 0 and has each of its
+        // segments counted in by one pass (VisibilityResultReadback)
+        render_pass_info.visibility_accumulate = true;
       }
       auto gpu_buffer_ = data->allocated_argbuf;
       auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, samples)
@@ -1350,6 +1391,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           uint64_t omitted;
           uint64_t origins;
           uint32_t parts;
+          uint32_t control_points;
+          uint32_t patch_per_group;
+          uint32_t so_workloads;
         };
         auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
             queue_.AllocateArgumentBuffer(seq_id_, sizeof(GS_MARSHAL_TASK) * task_count);
@@ -1380,6 +1424,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           tasks_data[i].omitted = omitted_address;
           tasks_data[i].origins = task.origins_va;
           tasks_data[i].parts = task.parts;
+          tasks_data[i].control_points = task.control_points;
+          tasks_data[i].patch_per_group = task.patch_per_group;
+          tasks_data[i].so_workloads = task.so_workloads;
           encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
           encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
           if (task.so_targets_va)
@@ -1469,6 +1516,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
+      data->state.layer_props.display_sync_enabled = data->after > 0;
       auto t0 = clock::now();
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->state,
@@ -1630,7 +1678,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
       cmdbuf.encodeTemporalScale(
           data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure,
-          use_scaler_fence ? data->scaler->fence() : WMT::Fence{}, data->props
+          {}, use_scaler_fence ? data->scaler->fence() : WMT::Fence{}, data->props
       );
 
       if (!use_scaler_fence)
@@ -1695,6 +1743,32 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
 template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::CommandBuffer, uint64_t, uint64_t);
 template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::CommandBuffer, uint64_t, uint64_t);
+
+namespace {
+
+bool
+sameTextureSubresource(const TextureViewRef &a, const TextureViewRef &b) {
+  if (a == b)
+    return true;
+  if (!a || !b)
+    return false;
+  return a->allocation == b->allocation && a->key.mip_start == b->key.mip_start && a->key.mip_end == b->key.mip_end &&
+         a->key.array_start == b->key.array_start && a->key.array_end == b->key.array_end;
+}
+
+bool
+clearColorCompatible(WMTPixelFormat clear_format, WMTPixelFormat render_format, const WMTClearColor &color) {
+  if (clear_format == render_format)
+    return true;
+  if (Forget_sRGB(clear_format) != Forget_sRGB(render_format))
+    return false;
+  // sRGB and linear views of the same UNORM format encode identical bytes at [0, 1] RGB endpoints
+  // (alpha is always linear in sRGB formats).
+  auto is_endpoint = [](double c) { return c <= 0.0 || c >= 1.0; };
+  return is_endpoint(color.r) && is_endpoint(color.g) && is_endpoint(color.b);
+}
+
+} // namespace
 
 MULLION_ENCODER_LIST_OP
 ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *latter) {
@@ -1773,10 +1847,21 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       // DontCare can be used because it's going to be cleared anyway
       // just keep in mind DontCare != DontStore
-      if (clear->clear_dsv & 1 && render->depth.attachment == clear->attachment)
-        render->depth.store_action = WMTStoreActionDontCare;
-      if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
-        render->stencil.store_action = WMTStoreActionDontCare;
+      if (render->render_target_array_length == clear->array_length) {
+        if (clear->clear_dsv) {
+          if ((clear->clear_dsv & 1) && sameTextureSubresource(render->depth.attachment, clear->attachment))
+            render->depth.store_action = WMTStoreActionDontCare;
+          if ((clear->clear_dsv & 2) && sameTextureSubresource(render->stencil.attachment, clear->attachment))
+            render->stencil.store_action = WMTStoreActionDontCare;
+        } else {
+          for (unsigned i = 0; i < render->render_target_count; i++) {
+            auto &color = render->colors[i];
+            if (color.store_action == WMTStoreActionStore && color.depth_plane == clear->depth_plane &&
+                sameTextureSubresource(color.attachment, clear->attachment))
+              color.store_action = WMTStoreActionDontCare;
+          }
+        }
+      }
     }
     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);
@@ -1797,6 +1882,37 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       }
     }
     return hasDataDependency(latter, former) ? MULLION_ENCODER_LIST_OP_SYNCHRONIZE : MULLION_ENCODER_LIST_OP_SWAP;
+  }
+
+  if (former->type == EncoderType::Clear) {
+    auto c0 = reinterpret_cast<ClearEncoderData *>(former);
+    auto c1 = reinterpret_cast<ClearEncoderData *>(latter);
+    if (c0->array_length == c1->array_length && c0->depth_plane == c1->depth_plane &&
+        sameTextureSubresource(c0->attachment, c1->attachment)) {
+      if (!c0->clear_dsv && !c1->clear_dsv) {
+        c1->fence_update.merge(c0->fence_update);
+        c1->fence_wait.merge(c0->fence_wait);
+        c1->fence_wait.subtract(c0->fence_update);
+        currentFrameStatistics().clear_pass_optimized++;
+        c0->~ClearEncoderData();
+        c0->next = nullptr;
+        c0->type = EncoderType::Null;
+        return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
+      }
+      if (c0->clear_dsv && c1->clear_dsv) {
+        c0->clear_dsv &= ~c1->clear_dsv;
+        if (c0->clear_dsv == 0) {
+          c1->fence_update.merge(c0->fence_update);
+          c1->fence_wait.merge(c0->fence_wait);
+          c1->fence_wait.subtract(c0->fence_update);
+          currentFrameStatistics().clear_pass_optimized++;
+          c0->~ClearEncoderData();
+          c0->next = nullptr;
+          c0->type = EncoderType::Null;
+        }
+        return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
+      }
+    }
   }
 
   if (former->type == EncoderType::Render) {
@@ -1988,7 +2104,9 @@ RenderEncoderColorAttachmentData *
 ArgumentEncodingContext::isClearColorSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
   for (unsigned i = 0; i < render->render_target_count; i++) {
     auto &attachment = render->colors[i];
-    if (attachment.attachment == clear->attachment && attachment.depth_plane == clear->depth_plane) {
+    if (attachment.depth_plane == clear->depth_plane &&
+        sameTextureSubresource(attachment.attachment, clear->attachment) &&
+        clearColorCompatible(clear->format, render->tile_barrier_pso_key.color_formats[i], clear->color)) {
       return &attachment;
     }
   }
@@ -1999,7 +2117,7 @@ RenderEncoderDepthAttachmentData *
 ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
   if ((clear->clear_dsv & 1) == 0)
     return nullptr;
-  if (render->depth.attachment != clear->attachment)
+  if (!sameTextureSubresource(render->depth.attachment, clear->attachment))
     return nullptr;
   return &render->depth;
 }
@@ -2008,7 +2126,7 @@ RenderEncoderStencilAttachmentData *
 ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
   if ((clear->clear_dsv & 2) == 0)
     return nullptr;
-  if (render->stencil.attachment != clear->attachment)
+  if (!sameTextureSubresource(render->stencil.attachment, clear->attachment))
     return nullptr;
   return &render->stencil;
 }

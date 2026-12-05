@@ -65,14 +65,19 @@ ever seen passing has not shown that it detects the defect.
 on a build with assertions enabled (Meson's `debugoptimized` or `debug`
 [build type](https://mesonbuild.com/Builtin-options.html)), under Metal's API validation, as every GPU family the
 change can reach: `tests/run.py --build <build> --wine <wine> --validate <tests>` runs the named tests as the Mac's
-own GPU, as Apple9, Apple8 and Apple7, and as those three again with Direct3D 12 kept off Metal 4 (`--family` names
-others, or fewer). New tests, and tests of timing, threading or the order of work, run more than once, since one pass
+own GPU, as Apple9, Apple8 and Apple7, and as those three again with Direct3D 12 kept off Metal 4, which only tests
+that load Direct3D 12 run (`--family` names others, or fewer). New tests, and tests of timing, threading or the order of work, run more than once, since one pass
 does not show that a result is stable: `--repeat <n>` runs each test that many times, and a test passes only when it
 gives the same passing answer every time.
 
 **3.3 Test the final revision.** The evidence covers the exact revision submitted, built from that source, with the
 tests loading the libraries that build produced. After a rebase, a split or any further edit, the checks it affects
-run again. The pull request gives the commit, the build options, the Mac and macOS version, the Wine distribution and
+run again. `tests/run.py` keeps each pass and skip under a hash of what the test depends on (its program and
+arguments, the build's libraries it loads, directly or through Wine's, the shader compilers, the settings by name and
+value, `mullion.conf` where the tests run, the Wine apart from the build installed in it, the runner, the macOS
+version and the GPU) and does not run a test again while that hash is unchanged, so a rebuild runs again only the
+tests that load a library that changed; `--fresh` runs every test. The
+pull request gives the commit, the build options, the Mac and macOS version, the Wine distribution and
 version, the commands and their results.
 
 **3.4 Report everything that did not pass.** Failures, skipped tests and checks that could not run are listed
@@ -96,6 +101,14 @@ once someone has run them. `MULLION_GPU_FAMILY` ([CODE.md 1.5](docs/CODE.md#1-de
 older GPU families on a newer Mac by masking selected capability queries. Other queries still describe the Mac's own
 GPU, and nothing changes its scheduling, compiler or timing, so a change for one GPU's own behaviour still needs
 that GPU.
+
+**3.7 CI checks what a Mac without a GPU can.** Every pull request builds each variant Mullion ships (x86_64 and x86
+with GCC and Clang, ARM64EC), runs the host tests with assertions and again under AddressSanitizer and
+UndefinedBehaviorSanitizer, packages the release archive, and checks the workflows, scripts and fault patches. A warning
+that marks undefined behaviour, or a call into an API newer than macOS 15 without an availability check, fails the
+build. A pull request is also set against main: its archive keeps every file and every export main's has, and its builds
+give no compiler warning main's do not. The `ci` check has to pass before a change can merge. GitHub's Macs have no GPU
+Mullion runs on, so CI runs none of the GPU tests: sections 3.2 to 3.4 stay the author's.
 
 A change to documentation alone needs none of this, only a reader's check that it is correct.
 

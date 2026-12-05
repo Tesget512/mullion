@@ -108,6 +108,13 @@ public:
           metal.supportsFamily(WMTGPUFamilyApple7) || always_icb || groups_work_together;
       if (!info.support_indirect_command_buffers)
         compute_function = cs_func;
+      uint64_t total_threads = uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth;
+      info.tgsize_is_multiple_of_sgwidth = total_threads > 0 && (total_threads % device_->GetSIMDWidth()) == 0;
+      if (total_threads > 0 && total_threads <= 1024)
+        info.max_total_threads_per_threadgroup = uint32_t(total_threads);
+      auto *rs = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
+      info.immutable_buffers = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
+                               (rs->NumStaticSamplers ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) : 0u);
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       if (DeferredPipeline::Enabled() && !groups_work_together) {
@@ -119,13 +126,13 @@ public:
           auto device = self->device_;
           if (!(self->pso = device->Archived(info, error, [&](auto &info, auto &error) {
                   return device->GetMTLDevice().newComputePipelineState(info, error);
-                }, self->library_key)))
+                }, self->archive_key)))
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
                      return metal.newComputePipelineState(info, error);
-                   }, library_key))) {
+                   }, archive_key))) {
         ERR("Failed to create compute PSO of shader ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->CS});
         return E_FAIL;
@@ -213,10 +220,16 @@ CreateComputePipelineState(
   auto pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
   if (HRESULT hr = PipelineKey(*pDesc, pso->library_key); FAILED(hr))
     return hr;
-  Lean(*pso.ptr(), pDevice, {.desc_cs = *pDesc});
+  Lean(*pso.ptr(), pDevice, {.desc_cs = *pDesc}, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)
     pso->cached_shaders = *cached;
   HRESULT hr = pso->Initialize(&desc);
+  // with d3d12.ignoreFailedPipelines, a pipeline that could not be made is one of nothing, whose dispatches are dropped
+  if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
+    WARN("CreateComputePipelineState: the pipeline could not be made; its dispatches are dropped (d3d12.ignoreFailedPipelines)");
+    pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
+    hr = S_OK;
+  }
   if (FAILED(hr))
     return hr;
   return pso->QueryInterface(riid, ppPipelineState);

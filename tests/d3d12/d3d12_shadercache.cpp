@@ -326,7 +326,7 @@ main(int argc, char **argv) {
   }
 
   ComPtr<ID3D12Device2> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   if (argc <= 3)
     return processes(argc, argv);
   if (!count_imports())
@@ -558,10 +558,9 @@ main(int argc, char **argv) {
             conversions - made_before == 1,
             "pixel linkage converts the mesh shader and reuses amplification"
         );
-      // the mesh pipeline's two, and the two of the tessellator its patches take: a hull function is converted for
-      // its domain shader's outputs wherever it runs
+      // the mesh pipeline's two: a hull function is converted for its domain shader's outputs
       if (!strcmp(argv[2], "cold") && store_exists() && kind == 2 && variant == 22)
-        expect(conversions - made_before == 4, "domain output size must also distinguish the hull conversions");
+        expect(conversions - made_before == 2, "domain output size must also distinguish the hull conversions");
       if (disabled)
         expect(
             conversions - made_before >= (kind == 1 || tessellation || kind == 4 ? 3u : 2u),

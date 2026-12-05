@@ -30,6 +30,9 @@ constexpr UINT D3D12_FEATURE_BARRIER_LAYOUT = 64;
 constexpr UINT D3D12_FEATURE_D3D12_OPTIONS19 = 48;
 constexpr UINT D3D12_FEATURE_D3D12_OPTIONS20 = 49;
 constexpr UINT D3D12_FEATURE_D3D12_OPTIONS21 = 53;
+constexpr UINT D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT = 54;
+// D3D12_TIGHT_ALIGNMENT_TIER: what a device reports for D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT
+constexpr UINT D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED = 0;
 struct D3D12_FEATURE_DATA_D3D12_OPTIONS19 {
   BOOL MismatchingOutputDimensionsSupported;
   UINT SupportedSampleCountsWithNoOutputs;
@@ -81,7 +84,7 @@ int
 main(int argc, char **argv) {
   printf("variant: %s; inputs: exhaustive\n", argc > 1 ? argv[1] : "api");
   ComPtr<ID3D12Device> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   const struct { DXGI_FORMAT format; const char *name; } formats[] = {
       DXGI_FORMATS,
       {reference::DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE, "DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE"},
@@ -380,13 +383,13 @@ main(int argc, char **argv) {
                E_INVALIDARG,
            "options 20 accepts size %u", size);
   // tier 1.0 is ExecuteIndirect's base, which the feature levels Mullion reports require; Mullion has no work graphs,
-  // nor tier 1.1's incrementing constant, nor the two capabilities
+  // nor tier 1.1's incrementing constant, and has shader model 6.8's two capabilities (d3d12_sm68)
   step("options 21");
   reference::D3D12_FEATURE_DATA_D3D12_OPTIONS21 options21{~0u, ~0u, ~0, ~0};
   expect(device->CheckFeatureSupport(D3D12_FEATURE(reference::D3D12_FEATURE_D3D12_OPTIONS21), &options21,
                                      sizeof(options21)) == S_OK &&
              options21.WorkGraphsTier == 0 && options21.ExecuteIndirectTier == 10 &&
-             !options21.SampleCmpGradientAndBiasSupported && !options21.ExtendedCommandInfoSupported,
+             options21.SampleCmpGradientAndBiasSupported && options21.ExtendedCommandInfoSupported,
          "options 21: work graphs %u, ExecuteIndirect tier %u, %u, %u", options21.WorkGraphsTier,
          options21.ExecuteIndirectTier, options21.SampleCmpGradientAndBiasSupported,
          options21.ExtendedCommandInfoSupported);
@@ -394,6 +397,19 @@ main(int argc, char **argv) {
     expect(device->CheckFeatureSupport(D3D12_FEATURE(reference::D3D12_FEATURE_D3D12_OPTIONS21), &options21, size) ==
                E_INVALIDARG,
            "options 21 accepts size %u", size);
+  // D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT (Agility SDK 1.716, DirectX-Headers' d3d12.idl): resources keep D3D12's
+  // 64 KiB placement alignment, which is tier 0, D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED. Unity 6.3 asks for it and
+  // falls back to Direct3D 11 when the query fails (PEAK), so it is answered, unlike an unknown feature
+  step("tight alignment");
+  UINT tier = ~0u;
+  HRESULT tier_hr =
+      device->CheckFeatureSupport(D3D12_FEATURE(reference::D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT), &tier, sizeof(tier));
+  expect(tier_hr == S_OK && tier == reference::D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED,
+         "tight alignment: hr %08lx, tier %u", tier_hr, tier);
+  for (UINT size : {0u, UINT(sizeof(tier) - 1), UINT(sizeof(tier) + 1)})
+    expect(device->CheckFeatureSupport(D3D12_FEATURE(reference::D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT), &tier, size) ==
+               E_INVALIDARG,
+           "tight alignment accepts size %u", size);
   // a priority reported for a queue type makes a queue of that type and priority, and normal is always one
   // (D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY). a global realtime queue that cannot be had is refused: "the request
   // succeeds or fails as-is" (D3D12_COMMAND_QUEUE_PRIORITY)
