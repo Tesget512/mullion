@@ -146,6 +146,14 @@ public:
     return obj_;
   }
 
+  WMT::Buffer buffer() const {
+    return buffer_;
+  }
+
+  uint64_t bufferGpuAddress() const {
+    return bufferGpuAddress_;
+  }
+
   Flags<TextureAllocationFlag>
   flags() const {
     return flags_;
@@ -161,8 +169,8 @@ public:
 
 private:
   TextureAllocation(
-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-      unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, uint64_t buffer_gpu_address, void *mapped_buffer,
+      const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
   );
   TextureAllocation(
       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
@@ -176,6 +184,7 @@ private:
 
   WMT::Reference<WMT::Texture> obj_;
   WMT::Reference<WMT::Buffer> buffer_;
+  uint64_t bufferGpuAddress_ = 0;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
   small_vector<TextureViewRef, 4> cached_view_;
@@ -288,6 +297,11 @@ public:
   unsigned
   miplevelCount() const {
     return info_.mipmap_level_count;
+  }
+
+  unsigned
+  bytesPerRow() const {
+    return bytes_per_row_;
   }
 
   TextureViewKey fullView;

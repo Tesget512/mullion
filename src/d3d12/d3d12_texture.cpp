@@ -36,6 +36,39 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
   return size > UINT64_MAX ? UINT64_MAX : uint64_t(size);
 }
 
+bool
+LinearAtomic64TextureLayout(
+    MTLD3D12Device *Device, const D3D12_RESOURCE_DESC &Desc, const WMTTextureInfo &Info, uint32_t &BytesPerRow,
+    uint64_t &BytesPerImage
+) {
+  const auto flags = Device->GetShaderFlags();
+  if ((flags & (SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64 | SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64)) !=
+      (SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64 | SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64))
+    return false;
+  if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || Info.type != WMTTextureType2D)
+    return false;
+  if (Info.mipmap_level_count != 1 || Info.array_length != 1 || Info.sample_count != 1)
+    return false;
+  if (!(Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+      (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ||
+      (Info.usage & WMTTextureUsageRenderTarget))
+    return false;
+  if (Desc.Format != DXGI_FORMAT_R32G32_TYPELESS && Desc.Format != DXGI_FORMAT_R32G32_UINT &&
+      Desc.Format != DXGI_FORMAT_R32G32_SINT)
+    return false;
+  if (Info.width == 0 || Info.height == 0 || Info.width > 65535 || Info.height > 65535)
+    return false;
+  uint64_t row_align =
+      std::max<uint64_t>(Device->GetMTLDevice().minimumLinearTextureAlignmentForPixelFormat(WMTPixelFormatRG32Uint), 8u);
+  uint64_t bpr = align(uint64_t(Info.width) * 8u, row_align);
+  uint64_t bpi = bpr * uint64_t(Info.height);
+  if (bpr > UINT32_MAX || bpi > UINT32_MAX)
+    return false;
+  BytesPerRow = uint32_t(bpr);
+  BytesPerImage = bpi;
+  return true;
+}
+
 HRESULT
 PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane) {
   MTL_DXGI_FORMAT_DESC Format;
@@ -380,9 +413,19 @@ public:
         }
       }
       bool placed_on_metal_heap = pHeap && pHeap->heap;
+      uint32_t linear_bpr = 0;
+      uint64_t linear_bpi = 0;
+      bool linear_atomic64 =
+          !Reserved && !pTexture && plane == 0 && flags.test(TextureAllocationFlag::CpuInvisible) &&
+          LinearAtomic64TextureLayout(device_, desc_, texture_info, linear_bpr, linear_bpi);
       WMTSizeAndAlign size_and_align{};
       if (placed_on_metal_heap) {
         size_and_align = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info);
+        if (linear_atomic64) {
+          auto buf_sa = device_->GetMTLDevice().heapBufferSizeAndAlign(linear_bpi, WMTResourceStorageModePrivate);
+          size_and_align.size = std::max(size_and_align.size, buf_sa.size);
+          size_and_align.align = std::max(size_and_align.align, buf_sa.align);
+        }
         // Metal's alignment may be more than the one the texture was placed by (4KB): its allocation has the room
         // (GetResourceAllocationInfo)
         offset = align(offset, size_and_align.align);
@@ -399,7 +442,9 @@ public:
           return E_INVALIDARG;
         texture_info = pTexture->texture_info;
       }
-      Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
+      Rc<Texture> storage = linear_atomic64
+                                ? new Texture(uint32_t(linear_bpi), linear_bpr, texture_info, device_->GetMTLDevice())
+                                : new Texture(texture_info, device_->GetMTLDevice());
       WMT::Texture adopted;
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
       storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags)
@@ -414,8 +459,10 @@ public:
       const bool needs_placed_residency =
           placed_on_metal_heap && !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
           (texture_info.usage & (WMTTextureUsageRenderTarget | WMTTextureUsageShaderWrite)) != 0;
-      if (!placed_on_metal_heap || needs_placed_residency) {
+      if (!placed_on_metal_heap || needs_placed_residency || linear_atomic64) {
         device_->RegisterResidency(storage->current()->texture());
+        if (storage->current()->buffer())
+          device_->RegisterResidency(storage->current()->buffer());
         residency_registered_ = true;
       }
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
@@ -435,9 +482,13 @@ public:
                                    registered = residency_registered_] {
       if (!registered)
         return;
-      for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
-        if (storage->current())
+      for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr()) {
+        if (storage->current()) {
           device->UnregisterResidency(storage->current()->texture());
+          if (storage->current()->buffer())
+            device->UnregisterResidency(storage->current()->buffer());
+        }
+      }
     });
   }
 

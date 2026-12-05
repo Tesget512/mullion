@@ -624,6 +624,7 @@ public:
   // (device_atomics64_native) on a GPU that has those
   bool device_atomics64 = false;
   bool device_atomics64_native = true;
+  bool device_atomics64_buffer_native = true;
   bool reads_dispatch_position = false;
   uint32_t input_control_point_count = ~0u;
   uint32_t output_control_point_count = ~0u;

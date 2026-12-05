@@ -381,6 +381,29 @@ is_dx_op(const Value *value) {
   return call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("dx.op.");
 }
 
+bool
+buffer_native_extreme(const CallInst *call, const ShaderInfo &info) {
+  if (!native_extreme(call))
+    return false;
+  auto made = dyn_cast<CallInst>(call->getArgOperand(1));
+  if (!made || !is_dx_op(made))
+    return false;
+  if (opcode(made) == AnnotateHandle) {
+    uint32_t kind =
+        cast<ConstantInt>(cast<Constant>(made->getArgOperand(2))->getAggregateElement(0u))->getZExtValue() & 0xffu;
+    return kind == 2 || kind == 10 || kind == 11 || kind == 12;
+  }
+  if (opcode(made) != CreateHandle || cast<ConstantInt>(made->getArgOperand(1))->getZExtValue() != UAV)
+    return false;
+  auto uav = info.uavMap.find(cast<ConstantInt>(made->getArgOperand(2))->getZExtValue());
+  if (uav == info.uavMap.end())
+    return false;
+  auto rtype = uav->second.resource_type;
+  return rtype == shader::common::ResourceType::NonApplicable ||
+         rtype == shader::common::ResourceType::TextureBuffer ||
+         rtype == shader::common::ResourceType::Texture2D;
+}
+
 // Operations whose results or control flow depend on the lanes that share a hardware wave. Group barriers and quads
 // are scoped below the wave, so a [WaveSize] declaration that reaches only them has no cross-lane semantics to enforce.
 bool
@@ -1250,6 +1273,7 @@ read_dxil(
                  (opcode(call) == AtomicBinOp || opcode(call) == AtomicCompareExchange)) {
           atomics64.push_back(call);
           shader->device_atomics64_native &= native_extreme(call);
+          shader->device_atomics64_buffer_native &= buffer_native_extreme(call, info);
         }
   shader->device_atomics64 = !atomics64.empty() && !buffer_split(atomics64, info);
   // threadgroups work together when one waits for what another does: a loop that reads globally coherent memory
@@ -2737,7 +2761,14 @@ convert_dxil(
     return !call->getType()->isIntegerTy(64) || (opcode(call) != AtomicBinOp && opcode(call) != AtomicCompareExchange) ||
            native_extreme(call);
   });
-  auto split_buffers = native_extremes ? std::nullopt : buffer_split(calls, info);
+  bool buffer_native_extremes =
+      !native_extremes && air.HasBufferAtomicMinMax64() &&
+      std::all_of(calls.begin(), calls.end(), [&](CallInst *call) {
+        return !call->getType()->isIntegerTy(64) ||
+               (opcode(call) != AtomicBinOp && opcode(call) != AtomicCompareExchange) ||
+               buffer_native_extreme(call, info);
+      });
+  auto split_buffers = (native_extremes || buffer_native_extremes) ? std::nullopt : buffer_split(calls, info);
 
   for (auto call : calls) {
     ir.SetInsertPoint(call);
@@ -3889,6 +3920,111 @@ convert_dxil(
         }
         ret = UndefValue::get(ty);
         break;
+      }
+      if (ty->isIntegerTy(64) && buffer_native_extremes) {
+        bool max = atomic_op(constant(a(2))) == AtomicRMWInst::UMax;
+        if (h.buffer) {
+          air.CreateAtomicMinMax64(
+              max,
+              unit_ptr(*h.buffer, ir.getInt64Ty(), ir.CreateLShr(byte_address(h, a(first), a(first + 1)), 3)), a(6)
+          );
+          ret = UndefValue::get(ty);
+          break;
+        }
+        auto &t = *h.texture;
+        auto i32 = ir.getInt32Ty();
+        auto i64 = ir.getInt64Ty();
+        if (t.Logical == Texture::texture_buffer) {
+          auto coord = texel_coord(call, first, ir.getInt32(0));
+          Value *elem = ir.CreateExtractElement(coord, uint64_t(0));
+          Value *count = ir.CreateTrunc(ir.CreateLShr(t.Metadata, 32), i32);
+          Value *base_addr = ir.CreateLoad(i64, ir.CreateConstGEP1_32(i64, t.Range, 1));
+          Value *in_bounds = ir.CreateAnd(ir.CreateICmpNE(base_addr, ir.getInt64(0)), ir.CreateICmpULT(elem, count));
+          if (air.Live)
+            in_bounds = ir.CreateAnd(in_bounds, ir.CreateLoad(ir.getInt1Ty(), air.Live));
+          auto head = ir.GetInsertBlock();
+          auto done = SplitBlock(head, &*ir.GetInsertPoint());
+          auto do_atomic = llvm::BasicBlock::Create(ctx.llvm, "buf_atomic64", ctx.function, done);
+          head->getTerminator()->eraseFromParent();
+          ir.SetInsertPoint(head);
+          ir.CreateCondBr(in_bounds, do_atomic, done);
+          ir.SetInsertPoint(do_atomic);
+          Value *ptr = ir.CreateIntToPtr(
+              ir.CreateAdd(base_addr, ir.CreateShl(ir.CreateZExt(elem, i64), 3)), i64->getPointerTo(1)
+          );
+          air.CreateAtomicMinMax64(max, ptr, a(6));
+          ir.CreateBr(done);
+          ir.SetInsertPoint(done, done->getFirstInsertionPt());
+          ret = UndefValue::get(ty);
+          break;
+        }
+        if (t.Logical == Texture::texture_2d) {
+          auto [address, array] = dxbc.TexelAddress(t, texel_coord(call, first, ir.getInt32(0)), no_offset, nullptr);
+          Value *base_addr = ir.CreateLoad(i64, t.Range);
+          Value *meta = ir.CreateLoad(i64, ir.CreateConstGEP1_32(i64, t.Range, 1));
+          Value *is_linear = ir.CreateAnd(ir.CreateICmpNE(base_addr, ir.getInt64(0)), ir.CreateICmpSLT(meta, ir.getInt64(0)));
+          auto head = ir.GetInsertBlock();
+          auto done = SplitBlock(head, &*ir.GetInsertPoint());
+          auto linear_bb = llvm::BasicBlock::Create(ctx.llvm, "lin_atomic64", ctx.function, done);
+          auto do_atomic = llvm::BasicBlock::Create(ctx.llvm, "lin_atomic64_do", ctx.function, done);
+          auto fallback_bb = llvm::BasicBlock::Create(ctx.llvm, "lin_atomic64_fb", ctx.function, done);
+          head->getTerminator()->eraseFromParent();
+          ir.SetInsertPoint(head);
+          ir.CreateCondBr(is_linear, linear_bb, fallback_bb);
+          ir.SetInsertPoint(linear_bb);
+          Value *coord_x = ir.CreateExtractElement(address, uint64_t(0));
+          Value *coord_y = ir.CreateExtractElement(address, uint64_t(1));
+          Value *width = ir.CreateAnd(ir.CreateTrunc(meta, i32), ir.getInt32(0xffff));
+          Value *height = ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(meta, 16), i32), ir.getInt32(0xffff));
+          Value *stride_qwords = ir.CreateAnd(ir.CreateLShr(meta, 32), ir.getInt64(0x7fffffff));
+          Value *in_bounds = ir.CreateAnd(ir.CreateICmpULT(coord_x, width), ir.CreateICmpULT(coord_y, height));
+          if (air.Live)
+            in_bounds = ir.CreateAnd(in_bounds, ir.CreateLoad(ir.getInt1Ty(), air.Live));
+          ir.CreateCondBr(in_bounds, do_atomic, done);
+          ir.SetInsertPoint(do_atomic);
+          Value *elem_idx = ir.CreateAdd(ir.CreateMul(ir.CreateZExt(coord_y, i64), stride_qwords), ir.CreateZExt(coord_x, i64));
+          Value *ptr = ir.CreateIntToPtr(ir.CreateAdd(base_addr, ir.CreateShl(elem_idx, 3)), i64->getPointerTo(1));
+          air.CreateAtomicMinMax64(max, ptr, a(6));
+          ir.CreateBr(done);
+          ir.SetInsertPoint(fallback_bb);
+          auto fb_br = ir.CreateBr(done);
+          ir.SetInsertPoint(fb_br);
+          if (auto fb_locks = atomic_locks()) {
+            auto code_val = atomic_op(constant(a(2)));
+            Value *key = base_addr;
+            auto n = isa<FixedVectorType>(address->getType()) ? cast<FixedVectorType>(address->getType())->getNumElements() : 1;
+            for (unsigned idx = 0; idx < 3; idx++) {
+              Value *comp = idx < n ? (n > 1 ? ir.CreateExtractElement(address, idx) : address) : ir.getInt32(0);
+              if (idx == 2)
+                comp = ir.CreateAdd(array ? array : comp, ir.CreateTrunc(meta, i32));
+              key = ir.CreateAdd(ir.CreateMul(key, ir.getInt64(0x9e3779b97f4a7c15)), ir.CreateZExt(comp, i64));
+            }
+            key = ir.CreateAdd(ir.CreateMul(key, ir.getInt64(0x9e3779b97f4a7c15)), ir.CreateLShr(meta, 32));
+            Word64 fb_word{
+                key, llvm::air::MemFlags::Texture,
+                [=, &ir, &air, &t]() -> Value * {
+                  auto texel_val = air.CreateRead(t.Texture, t.Handle, address, array, nullptr, ir.getInt32(0), true).first;
+                  return ir.CreateOr(
+                      ir.CreateZExt(ir.CreateExtractElement(texel_val, uint64_t(0)), i64),
+                      ir.CreateShl(ir.CreateZExt(ir.CreateExtractElement(texel_val, 1), i64), 32)
+                  );
+                },
+                [=, &ir, &air, &t](Value *updated) {
+                  Value *halves = Constant::getNullValue(FixedVectorType::get(i32, 4));
+                  halves = ir.CreateInsertElement(halves, ir.CreateTrunc(updated, i32), uint64_t(0));
+                  halves = ir.CreateInsertElement(halves, ir.CreateTrunc(ir.CreateLShr(updated, 32), i32), 1);
+                  air.CreateWrite(t.Texture, t.Handle, address, array, nullptr, ir.getInt32(0), halves, true);
+                }};
+            locked(
+                fb_word, fb_locks,
+                [&](Value *prev) { return buildAtomicRMWValue(code_val, ir, prev, a(6)); },
+                std::optional(code_val), a(6)
+            );
+          }
+          ir.SetInsertPoint(done, done->getFirstInsertionPt());
+          ret = UndefValue::get(ty);
+          break;
+        }
       }
       // split_buffers holds only where every 64-bit atomic of the shader is on a raw or structured buffer
       if (ty->isIntegerTy(64) && split_buffers && h.buffer) {
@@ -5070,6 +5206,7 @@ convert_dxil_mesh_stage(
           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
           .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
+          .bufferAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64),
           .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
           .noHelperQuery = bool(shader_flags & SM50_SHADER_FLAG_NO_HELPER_QUERY),
@@ -5228,6 +5365,7 @@ convert_dxil_ray_shader(
           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
           .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
+          .bufferAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64),
           .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
           .noHelperQuery = bool(shader_flags & SM50_SHADER_FLAG_NO_HELPER_QUERY),

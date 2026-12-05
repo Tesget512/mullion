@@ -113,6 +113,7 @@ public:
   bool sampleNaNToZero = false;
   bool defuseFma = false;
   bool noAtomicMinMax64 = false;
+  bool bufferAtomicMinMax64 = false;
   bool noCustomBorder = false;
   bool noMinMaxFilter = false;
   // simd_is_helper_thread() answers true for every pixel lane (AMDRadeonX6000MTLDriver): no lane is told apart as a helper
@@ -334,6 +335,7 @@ public:
   Value *RasterScale = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
   bool HasAtomicMinMax64() const { return !options.noAtomicMinMax64; }
+  bool HasBufferAtomicMinMax64() const { return options.bufferAtomicMinMax64; }
   bool HasHelperQuery() const { return !options.noHelperQuery; }
 
   /* Pull-based Interpolation */

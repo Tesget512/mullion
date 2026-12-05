@@ -118,6 +118,10 @@ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba,
 HRESULT PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u
 );
+bool LinearAtomic64TextureLayout(
+    MTLD3D12Device *Device, const D3D12_RESOURCE_DESC &Desc, const WMTTextureInfo &Info, uint32_t &BytesPerRow,
+    uint64_t &BytesPerImage
+);
 
 template <typename T>
 static HRESULT
@@ -2597,6 +2601,13 @@ public:
           if (plane)
             PopulateWMTTextureInfo(this, texture_info, *desc, plane);
           auto size_and_align = GetMTLDevice().heapTextureSizeAndAlign(texture_info);
+          uint32_t linear_bpr = 0;
+          uint64_t linear_bpi = 0;
+          if (plane == 0 && LinearAtomic64TextureLayout(this, *desc, texture_info, linear_bpr, linear_bpi)) {
+            auto buf_sa = GetMTLDevice().heapBufferSizeAndAlign(linear_bpi, WMTResourceStorageModePrivate);
+            size_and_align.size = std::max(size_and_align.size, buf_sa.size);
+            size_and_align.align = std::max(size_and_align.align, buf_sa.align);
+          }
           resource_info.SizeInBytes = align(resource_info.SizeInBytes, size_and_align.align) + size_and_align.size;
           resource_info.Alignment = std::max<UINT64>(resource_info.Alignment, size_and_align.align);
         }

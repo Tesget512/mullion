@@ -65,17 +65,21 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     awaitsMove(true) {}
 
 TextureAllocation::TextureAllocation(
-    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-    unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, uint64_t buffer_gpu_address, void *mapped_buffer,
+    const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
     mappedMemory(mapped_buffer),
     formatView(info.usage & WMTTextureUsagePixelFormatView),
     buffer_(std::move(buffer)),
+    bufferGpuAddress_(buffer_gpu_address),
     flags_(flags) {
   auto info_copy = info;
-  obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
-  kept_ = heartbeat::Keep(buffer_, uint64_t(bytes_per_row) * info.height * info.depth * info.array_length);
+  if (buffer_) {
+    obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
+    if (!flags.test(TextureAllocationFlag::AllocatedOnHeap))
+      kept_ = heartbeat::Keep(buffer_, uint64_t(bytes_per_row) * info.height * info.depth * info.array_length);
+  }
 
   gpuResourceID = info_copy.gpu_resource_id;
   machPort = 0;
@@ -233,7 +237,9 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
     buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, MULLION_PAGE_SIZE));
 #endif
     auto buffer = device_.newBuffer(buffer_info);
-    return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
+    return new TextureAllocation(
+        this, std::move(buffer), buffer_info.gpu_address, buffer_info.memory.get(), info, bytes_per_row_, flags
+    );
   }
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
   return new TextureAllocation(this, std::move(texture), info, flags);
@@ -257,6 +263,14 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
   if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && memory::Lossy(device_, info))
     info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
   flags.set(TextureAllocationFlag::AllocatedOnHeap);
+  if (bytes_per_image_) {
+    WMTBufferInfo buffer_info{};
+    buffer_info.length = bytes_per_image_;
+    buffer_info.options = options;
+    buffer_info.memory.set(nullptr);
+    auto buffer = heap.newBuffer(buffer_info, heap_offset);
+    return new TextureAllocation(this, std::move(buffer), buffer_info.gpu_address, nullptr, info, bytes_per_row_, flags);
+  }
   return new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags);
 }
 

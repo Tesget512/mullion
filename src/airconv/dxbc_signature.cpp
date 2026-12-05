@@ -1413,6 +1413,11 @@ void declare_dispatch_origin(SM50ShaderInternal *sm50_shader) {
   auto index = sm50_shader->func_signature.DefineInput(InputStageInGridOrigin{});
   sm50_shader->signature_handlers.push_back([=](SignatureContext &ctx) {
     ctx.prologue << make_effect([=](struct context ctx) {
+      bool native64 = ctx.air.HasAtomicMinMax64()
+                          ? sm50_shader->device_atomics64_native
+                          : (ctx.air.HasBufferAtomicMinMax64() && sm50_shader->device_atomics64_buffer_native);
+      if (!sm50_shader->groups_work_together && native64)
+        return std::monostate{};
       auto origin = ctx.function->getArg(index);
       auto &res = ctx.resource;
       if (res.thread_group_id_arg)

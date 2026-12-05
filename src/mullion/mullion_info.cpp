@@ -71,6 +71,22 @@ SwitchedShaderFlags() {
   return SM50_SHADER_FLAG(coarse_discard ? SM50_SHADER_FLAG_COARSE_DISCARD_ALWAYS : 0);
 }
 
+static bool
+SupportsBufferAtomicMinMax64(WMT::Device device) {
+  static const char source[] = R"(#include <metal_stdlib>
+using namespace metal;
+kernel void probe_atomic64_buf(device atomic_ulong *buf [[buffer(0)]]) {
+  atomic_max_explicit(buf, 1ul, memory_order_relaxed);
+  atomic_min_explicit(buf, 0ul, memory_order_relaxed);
+}
+)";
+  WMT::Reference<WMT::Error> error;
+  auto library = device.newLibraryWithSource(source, error);
+  auto function = library ? library.newFunction("probe_atomic64_buf") : WMT::Reference<WMT::Function>{};
+  auto pipeline = function ? device.newComputePipelineState(function, error) : WMT::Reference<WMT::ComputePipelineState>{};
+  return bool(pipeline);
+}
+
 SM50_SHADER_FLAG
 GPUShaderFlags(WMT::Device device) {
   auto given = env::getEnvVar("MULLION_SHADER_FLAGS");
@@ -80,15 +96,19 @@ GPUShaderFlags(WMT::Device device) {
     auto flags = std::strtoul(given.c_str(), &end, 0);
     constexpr auto known = SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO | SM50_SHADER_FLAG_DEFUSE_FMA |
                            SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64 | SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES |
-                           SM50_SHADER_FLAG_COHERENT_GROUP_SYNC | SM50_SHADER_FLAG_NO_HELPER_QUERY;
+                           SM50_SHADER_FLAG_COHERENT_GROUP_SYNC | SM50_SHADER_FLAG_NO_HELPER_QUERY |
+                           SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64;
     if (end != given.c_str() && !*end && errno != ERANGE &&
         !(flags & ~static_cast<unsigned long>(known)) && given.find('-') == std::string::npos)
       return SM50_SHADER_FLAG(flags | SwitchedShaderFlags());
     ERR("Invalid MULLION_SHADER_FLAGS '", given, "'; using device defaults");
   }
   uint32_t flags = 0;
-  if (!device.supportsFamily(WMTGPUFamilyApple8))
+  if (!device.supportsFamily(WMTGPUFamilyApple8)) {
     flags |= SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64;
+    if (SupportsBufferAtomicMinMax64(device))
+      flags |= SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64;
+  }
   // On the tested RX 6750 GRE driver, the fragment helper query also reports covered pixels as helpers.
   // Use Metal's device name so DXGI adapter ID overrides cannot select this workaround.
   if (!device.supportsFamily(WMTGPUFamilyApple7) && device.name().getUTF8String() == "AMD Radeon RX 6750 GRE")

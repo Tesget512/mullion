@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 136
+#define AIRCONV_VERSION 137
 
 #ifdef __cplusplus
 #include <string>
@@ -235,6 +235,9 @@ struct MTL_SHADER_REFLECTION {
   /* every one of them an unsigned minimum or maximum without a result, which a GPU with native 64-bit min and max runs
      without a lock */
   uint32_t DeviceAtomics64Native;
+  /* every one of them an unsigned minimum or maximum without a result on a buffer, texel buffer, or 2D texture,
+     which a GPU with native 64-bit buffer min and max runs without a lock via linear texture backing */
+  uint32_t DeviceAtomics64BufferNative;
   /* a mesh shader's triangles a Metal mesh can grow for conservative rasterization (SM50_SHADER_MESH_SHADER_DATA's
      triangles), 0 where it cannot: lines, a shader that writes resources (its group runs once a slice), or outputs too
      large; and the most primitives it outputs */
@@ -598,6 +601,9 @@ enum SM50_SHADER_FLAG {
   /* simd_is_helper_thread() is true for every pixel lane (non-Apple GPUs, seen on AMDRadeonX6000MTLDriver): pixel shaders
      take no lane for a helper, as helper lanes are not in SIMD-group operations there */
   SM50_SHADER_FLAG_NO_HELPER_QUERY = 1 << 10,
+  /* the device lacks native texture 64-bit atomic min/max (NO_ATOMIC_MINMAX64) but supports native 64-bit atomic
+     min/max on device buffers, allowing linear buffer-backed 2D textures and buffers to run lock-free */
+  SM50_SHADER_FLAG_BUFFER_ATOMIC_MINMAX64 = 1 << 11,
 };
 
 struct SM50_SHADER_COMMON_DATA {

@@ -323,10 +323,19 @@ public:
       gpu_storage.UAVTexture.metadata =
           WSize ? (uint64_t)FirstWSlice << 32 | WSize : TextureMetadata(Texture->arrayLength(View), 0) | MinMipFeedback;
       // backing allocation, then first slice and mip as DWORDs, for aliased 64-bit atomics
-      gpu_storage.UAVTexture.padding[0] = texture_view.allocation->gpuResourceID;
-      gpu_storage.UAVTexture.padding[1] = std::bit_cast<uint64_t>(
-          std::array<uint32_t, 2>{uint32_t(View.array_start), uint32_t(View.mip_start)}
-      );
+      if (texture_view.allocation->buffer() && texture_view.allocation->bufferGpuAddress() && View.mip_start == 0 &&
+          View.array_start == 0 && Texture->bytesPerRow() >= 8 && Texture->width() <= 65535 &&
+          Texture->height() <= 65535) {
+        uint64_t stride_qwords = Texture->bytesPerRow() / 8;
+        gpu_storage.UAVTexture.padding[0] = texture_view.allocation->bufferGpuAddress();
+        gpu_storage.UAVTexture.padding[1] = (uint64_t(1) << 63) | (stride_qwords << 32) |
+                                            (uint64_t(Texture->height()) << 16) | uint64_t(Texture->width());
+      } else {
+        gpu_storage.UAVTexture.padding[0] = texture_view.allocation->gpuResourceID;
+        gpu_storage.UAVTexture.padding[1] = std::bit_cast<uint64_t>(
+            std::array<uint32_t, 2>{uint32_t(View.array_start), uint32_t(View.mip_start)}
+        );
+      }
     }
     return S_OK;
   }
