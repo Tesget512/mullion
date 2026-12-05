@@ -439,8 +439,8 @@ public:
     }
     // a compute pipeline's thread execution width is the SIMD-group width
     simd_width_ = occlusion_sum.threadExecutionWidth();
-    // each GPU core runs four SIMD groups at once; Metal reports neither, so it is an estimate, as on other drivers
-    total_lanes_ = GetMTLDevice().gpuCoreCount() * 4 * simd_width_;
+    uint32_t simds_per_core = GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) ? 4u : 2u;
+    total_lanes_ = GetMTLDevice().gpuCoreCount() * simds_per_core * simd_width_;
     // the lock words of 64-bit atomics (dxil_converter.cpp): as many as lanes run at once, a power of two, whose mask
     // is word 0, and after them the flag of an atomic that gave up waiting
     // before them, where every shader finds it, the header of the structure of nothing
@@ -542,7 +542,10 @@ public:
     auto memory = pipeline.staticThreadgroupMemoryLength();
     if (memory && !GetMTLDevice().supportsFamily(WMTGPUFamilyApple9))
       per_core = std::min<uint64_t>(per_core, GetMTLDevice().maxThreadgroupMemoryLength() / memory);
-    return std::max<uint64_t>(per_core, 1) * GetMTLDevice().gpuCoreCount();
+    uint64_t groups = std::max<uint64_t>(per_core, 1) * GetMTLDevice().gpuCoreCount();
+    if (!GetMTLDevice().supportsFamily(WMTGPUFamilyApple7))
+      groups = std::min<uint64_t>(groups, std::max<uint64_t>(total_lanes_ / threads, 1));
+    return groups;
   }
 
   SM50_SHADER_METAL_VERSION
