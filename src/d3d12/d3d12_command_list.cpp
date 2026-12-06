@@ -2641,8 +2641,12 @@ public:
     // a copy into a texture may run before the render pass, but not one of RGB32 or D24 texels, which a kernel
     // converts
     Hoisted hoisted{this};
-    MTL_DXGI_FORMAT_DESC hoisted_format;
-    if (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+    MTL_DXGI_FORMAT_DESC hoisted_format, hoisted_src_format{};
+    const bool src_is_emulated_d24 =
+        pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+        SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), src_desc.Format, hoisted_src_format)) &&
+        (hoisted_src_format.Flag & MTL_DXGI_FORMAT_EMULATED_D24);
+    if (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !src_is_emulated_d24 &&
         SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), dst_desc.Format, hoisted_format)) &&
         !(hoisted_format.Flag & (MTL_DXGI_FORMAT_EMULATED_RGB32 | MTL_DXGI_FORMAT_EMULATED_D24))) {
       if (!PreCopy(hoisted, pDst->pResource, pDst->SubresourceIndex, pSrc->pResource,
@@ -2804,6 +2808,16 @@ public:
           cmd_to_tmp.options = (src_planar_count > 1) ? (src_planar ? WMTBlitOptionStencilFromDepthStencil
                                                                     : WMTBlitOptionDepthFromDepthStencil)
                                                       : WMTBlitOptionNone;
+
+          // Emulated D24_UNORM_S8_UINT stores depth as float32 in Metal, whereas a non-D24 texture
+          // (e.g. R32_UINT / R32_FLOAT / R32_SINT) stores raw 24-bit UNORM codes in the low 24 bits.
+          const bool src_emulated_d24 = !src_planar && (src_format.Flag & MTL_DXGI_FORMAT_EMULATED_D24);
+          const bool dst_emulated_d24 = !dst_planar && (dst_format.Flag & MTL_DXGI_FORMAT_EMULATED_D24);
+          if (src_emulated_d24 != dst_emulated_d24) {
+            if (!allocator_->CopyD24(dst_emulated_d24, temp_buffer, temp_buffer_offset, bytes_per_row, temp_buffer,
+                                     temp_buffer_offset, bytes_per_row, {width, height, 1}))
+              return;
+          }
 
           auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
           cmd_to_tex.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
