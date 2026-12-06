@@ -21,6 +21,7 @@
 #include "d3d12_command_encoder.hpp"
 #include "d3d12_deferred_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
+#include "d3d12_gpu_quirks.hpp"
 #include "d3d12_device_interfaces.hpp"
 #include "d3d12_recording_arena.hpp"
 #include "dxgi1_2.h"
@@ -921,6 +922,8 @@ public:
   static constexpr uint32_t kTessellationMostPoints = 1u << 20, kTessellationMostIndices = 3u << 20;
   // the mesh memory a draw's mesh threadgroups share (MeshBytesPerDraw)
   uint64_t mesh_bytes_per_draw = -1ull;
+  // centralized runtime driver/hardware quirk table (d3d12_gpu_quirks.hpp)
+  GpuQuirks quirks{};
   // what the device's command allocators record into: commands, and what the GPU reads of them. Metal reads
   // `arguments` through buffers over its start, each twice the last, as it is handed out (MTLD3D12CommandAllocator::
   // GrowArguments): a GPU capture copies all of a buffer the CPU writes for each command buffer that uses it, which

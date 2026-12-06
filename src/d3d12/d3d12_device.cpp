@@ -345,6 +345,7 @@ public:
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
         shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())) {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
+    quirks = DetectGpuQuirks(adapter_->GetMTLDevice());
     min_gpu_buffer_alignment = adapter_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) ? 1 : 32;
     if (GetMTLDevice().supportsPlacementSparse())
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})

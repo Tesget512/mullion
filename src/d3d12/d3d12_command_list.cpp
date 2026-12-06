@@ -3794,22 +3794,19 @@ public:
     return true;
   }
 
-  // the clear's kernel joins the open compute pass (share_compute_), and the list's next dispatch binds its own
-  // pipeline and arguments again
+  // UAV clears share and keep an open compute pass (share_compute_) so consecutive clears coalesce into a single
+  // Metal compute encoder separated by OrderDispatches() memory barriers; the list's next dispatch rebinds its state
   struct SharedComputePass {
     MTLD3D12GraphicsCommandListImpl *list;
-    bool shared;
-    SharedComputePass(MTLD3D12GraphicsCommandListImpl *list) :
-        list(list),
-        shared(list->allocator_->encoder_current && list->allocator_->encoder_current->type == EncoderType::Compute) {
-      list->allocator_->share_compute_ = shared;
+    SharedComputePass(MTLD3D12GraphicsCommandListImpl *list) : list(list) {
+      list->allocator_->share_compute_ = true;
     }
     ~SharedComputePass() {
       list->allocator_->share_compute_ = false;
-      if (shared)
-        list->dirty_state_.set(
-            DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
-        );
+      list->compute_pso_is_icb_ = false;
+      list->dirty_state_.set(
+          DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
+      );
     }
   };
 
@@ -4905,7 +4902,10 @@ public:
 
     // Metal's own resolve is of a whole attachment into one as large, by averaging colors of the formats it resolves
     bool hw_resolved = false;
-    if (ResolveMode == D3D12_RESOLVE_MODE_AVERAGE && !planes &&
+    const bool force_shader_resolve =
+        device_->quirks.srgb_msaa_resolve_not_linear &&
+        Is_sRGBVariant(WMTPixelFormat(ORIGINAL_FORMAT(format.PixelFormat)));
+    if (!force_shader_resolve && ResolveMode == D3D12_RESOLVE_MODE_AVERAGE && !planes &&
         any_bit_set(device_->GetMTLPixelFormatCapability(format.PixelFormat) & FormatCapability::Resolve) &&
         !target_x && !target_y && !memcmp(&rect, &whole, sizeof(rect)) &&
         target->width(target_view) == (UINT)whole.right && target->height(target_view) == (UINT)whole.bottom) {
