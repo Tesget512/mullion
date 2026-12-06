@@ -1550,15 +1550,27 @@ CastsAcrossLayouts(WMT::Device device, uint32_t format, bool fully_typed) {
   MTL_DXGI_FORMAT_DESC own, other;
   if (FAILED(MTLQueryDXGIFormat(device, format, own)))
     return false;
+  const bool apple_gpu = device.supportsFamily(WMTGPUFamilyApple7);
+  const auto own_pixel = WMTPixelFormat(ORIGINAL_FORMAT(own.PixelFormat));
+  // Standard Metal 3 / non-Apple GPUs (AMD, NVIDIA, Intel) do not rely on Apple TBDR lossless compression
+  // exemptions and may strictly validate MTLTextureUsagePixelFormatView for sRGB <-> Linear twin views
+  // (including B8G8R8A8_UNORM_SRGB / B8G8R8X8_UNORM_SRGB, whose linear enum values precede their typeless ID)
+  // and for cross-layout casts within a DXGI type group (e.g., R16_FLOAT <-> R16_UNORM resolve views).
+  if (!apple_gpu && Is_sRGBVariant(own_pixel))
+    return true;
   // a float format is one not integer whose values pass 1
   auto floating = [](const MTL_DXGI_FORMAT_DESC &desc) {
     return !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(desc.PixelFormat))) && BorderColorRange(desc)[1] > 1;
   };
-  auto layout = [](const MTL_DXGI_FORMAT_DESC &desc) { return Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(desc.PixelFormat))); };
+  auto layout = [apple_gpu](const MTL_DXGI_FORMAT_DESC &desc) {
+    auto fmt = WMTPixelFormat(ORIGINAL_FORMAT(desc.PixelFormat));
+    return apple_gpu ? Forget_sRGB(fmt) : fmt;
+  };
   uint32_t type = DXGIFormatType(format);
   for (uint32_t member = type; DXGIFormatType(member) == type; member++)
     if (SUCCEEDED(MTLQueryDXGIFormat(device, member, other)) && !(other.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-        !DepthStencilPlanarFlags(other.PixelFormat) && (!fully_typed || floating(own) == floating(other)) &&
+        !DepthStencilPlanarFlags(other.PixelFormat) &&
+        (!apple_gpu || !fully_typed || floating(own) == floating(other)) &&
         layout(other) != layout(own))
       return true;
   return false;
