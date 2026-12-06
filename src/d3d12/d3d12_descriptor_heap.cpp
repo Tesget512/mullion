@@ -298,8 +298,14 @@ public:
     cpu_storage.ConstantBuffer.size = SizeInBytes;
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
-      gpu_storage.ConstantBuffer.address = VA && SizeInBytes ? VA : device_->GetNullBuffer();
-      gpu_storage.ConstantBuffer.size = SizeInBytes;
+      if (VA && SizeInBytes) {
+        gpu_storage.ConstantBuffer.address = VA;
+        gpu_storage.ConstantBuffer.size = SizeInBytes;
+      } else {
+        gpu_storage.ZeroFilled = {{}};
+        gpu_storage.ConstantBuffer.address = device_->GetNullBuffer();
+        gpu_storage.ConstantBuffer.size = SM50_TEXTURE_METADATA_UNBOUND;
+      }
     }
     return S_OK;
   }
@@ -359,7 +365,7 @@ public:
         gpu_storage.UAVTexelBuffer.padding[1] = UAVBuffer->current()->gpuAddress() + Slice.byteOffset;
       } else {
         gpu_storage.UAVTexelBuffer.resource_id = 0;
-        gpu_storage.UAVTexelBuffer.metadata = 0;
+        gpu_storage.UAVTexelBuffer.metadata = SM50_TEXTURE_METADATA_UNBOUND;
         gpu_storage.UAVTexelBuffer.padding[0] = 0;
         gpu_storage.UAVTexelBuffer.padding[1] = 0;
       }
@@ -383,7 +389,7 @@ public:
         gpu_storage.UAVBuffer.counter_pointer = Counter ? Counter->current()->gpuAddress() + CounterOffsetInBytes : 0;
       } else {
         gpu_storage.UAVBuffer.pointer = device_->GetNullBuffer();
-        gpu_storage.UAVBuffer.metadata = 0;
+        gpu_storage.UAVBuffer.metadata = SM50_TEXTURE_METADATA_UNBOUND;
         gpu_storage.UAVBuffer.counter_pointer = 0;
       }
     }
@@ -407,7 +413,7 @@ public:
         gpu_storage.UAVTexelBuffer.padding[1] = Buffer->current()->gpuAddress() + Slice.byteOffset;
       } else {
         gpu_storage.UAVTexelBuffer.resource_id = 0;
-        gpu_storage.UAVTexelBuffer.metadata = 0;
+        gpu_storage.UAVTexelBuffer.metadata = SM50_TEXTURE_METADATA_UNBOUND;
         gpu_storage.UAVTexelBuffer.padding[1] = 0;
       }
     }
@@ -441,7 +447,7 @@ public:
         gpu_storage.SRVBuffer.metadata = Slice.byteLength;
       } else {
         gpu_storage.SRVBuffer.pointer = device_->GetNullBuffer();
-        gpu_storage.SRVBuffer.metadata = 0;
+        gpu_storage.SRVBuffer.metadata = SM50_TEXTURE_METADATA_UNBOUND;
       }
     }
     return S_OK;
@@ -459,10 +465,12 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
       if (pDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
-          (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
+          (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW)) {
         gpu_storage.SRVBuffer.pointer = device_->GetNullBuffer();
-      else
+        gpu_storage.SRVBuffer.metadata = SM50_TEXTURE_METADATA_UNBOUND;
+      } else {
         AddUnboundTexture(gpu_storage, TextureType(pDesc->ViewDimension), pDesc->Format, false);
+      }
     }
     return S_OK;
   }
@@ -479,10 +487,12 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
       if (pDesc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
-          (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
+          (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW)) {
         gpu_storage.UAVBuffer.pointer = device_->GetNullBuffer();
-      else
+        gpu_storage.UAVBuffer.metadata = SM50_TEXTURE_METADATA_UNBOUND;
+      } else {
         AddUnboundTexture(gpu_storage, TextureType(D3D12_SRV_DIMENSION(pDesc->ViewDimension)), pDesc->Format, true);
+      }
     }
     return S_OK;
   }
