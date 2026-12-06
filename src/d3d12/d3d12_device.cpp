@@ -1081,7 +1081,7 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS16))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS16 *>(pFeatureData);
-      out->GPUUploadHeapSupported = !advertise_numa_;
+      out->GPUUploadHeapSupported = TRUE;
       out->DynamicDepthBiasSupported = TRUE;
       return S_OK;
     }
