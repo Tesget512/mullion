@@ -1081,7 +1081,7 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS16))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS16 *>(pFeatureData);
-      out->GPUUploadHeapSupported = !advertise_numa_;
+      out->GPUUploadHeapSupported = GPUUploadHeapSupported();
       out->DynamicDepthBiasSupported = TRUE;
       return S_OK;
     }
@@ -1719,6 +1719,11 @@ public:
     return __ret;
   };
 
+  bool
+  GPUUploadHeapSupported() const {
+    return !advertise_numa_;
+  }
+
   HRESULT STDMETHODCALLTYPE
   CreateCommittedResource(
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
@@ -1726,7 +1731,7 @@ public:
   ) {
     InitReturnPtr(ppResource);
     HRESULT hr = S_OK;
-    hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_);
+    hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_, GPUUploadHeapSupported());
     if (FAILED(hr))
       return hr;
     hr = ValidateResourceDescs(pDesc, pHeapProps);
@@ -1764,7 +1769,7 @@ public:
   HRESULT STDMETHODCALLTYPE
   CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
     HRESULT hr = S_OK;
-    hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_);
+    hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_, GPUUploadHeapSupported());
     if (FAILED(hr))
       return hr;
     hr = mullion::CreateHeap(this, pDesc, riid, ppHeap);
@@ -1785,7 +1790,9 @@ public:
     auto d3d12heap = static_cast<MTLD3D12Heap *>(pHeap);
     auto heap_desc = d3d12heap->GetDesc();
     HRESULT hr = S_OK;
-    hr = d3d12heap->memory ? S_OK : ValidateHeapProperties(&heap_desc.Properties, heap_desc.Flags, advertise_numa_);
+    hr = d3d12heap->memory
+             ? S_OK
+             : ValidateHeapProperties(&heap_desc.Properties, heap_desc.Flags, advertise_numa_, GPUUploadHeapSupported());
     if (FAILED(hr))
       return hr;
     hr = ValidateResourceDescs(pDesc, &heap_desc.Properties);

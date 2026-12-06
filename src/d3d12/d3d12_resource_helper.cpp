@@ -377,7 +377,9 @@ ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERT
 }
 
 HRESULT
-ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags, bool AdapterIsNUMA) {
+ValidateHeapProperties(
+    const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags, bool AdapterIsNUMA, bool GpuUploadHeapSupported
+) {
   switch (pHeapProps->Type) {
   case D3D12_HEAP_TYPE_DEFAULT:
   case D3D12_HEAP_TYPE_READBACK: {
@@ -385,8 +387,16 @@ ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS
       return FAIL(E_INVALIDARG);
     [[fallthrough]];
   }
-  case D3D12_HEAP_TYPE_UPLOAD:
+  case D3D12_HEAP_TYPE_UPLOAD: {
+    if (pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_UNKNOWN)
+      return FAIL(E_INVALIDARG);
+    if (pHeapProps->MemoryPoolPreference != D3D12_MEMORY_POOL_UNKNOWN)
+      return FAIL(E_INVALIDARG);
+    break;
+  }
   case sdk::D3D12_HEAP_TYPE_GPU_UPLOAD: {
+    if (!GpuUploadHeapSupported)
+      return FAIL(E_INVALIDARG);
     if (pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_UNKNOWN)
       return FAIL(E_INVALIDARG);
     if (pHeapProps->MemoryPoolPreference != D3D12_MEMORY_POOL_UNKNOWN)
