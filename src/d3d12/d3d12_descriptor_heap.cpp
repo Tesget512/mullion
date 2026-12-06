@@ -271,7 +271,14 @@ public:
       auto &texture_view = Texture->view(View);
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.SRVTexture.resource_id = texture_view.gpuResourceID;
-      gpu_storage.SRVTexture.metadata = TextureMetadata(Texture->arrayLength(View), ResourceMinLODClamp);
+      // When ResourceMinLODClamp exceeds the view's last mip (d3d12_texture.cpp clamps it to miplevelCount),
+      // D3D11.3 5.8.5 requires both Load and Sample* to read zeros; Metal's min_lod_clamp still samples
+      // the coarsest mip unless SM50_TEXTURE_METADATA_UNBOUND is also set.
+      const bool clamped_out =
+          !Multisample && View.mip_end > View.mip_start && ResourceMinLODClamp >= float(View.mip_end - View.mip_start);
+      gpu_storage.SRVTexture.metadata =
+          TextureMetadata(Texture->arrayLength(View), ResourceMinLODClamp) |
+          (clamped_out ? SM50_TEXTURE_METADATA_UNBOUND : 0);
       if (Multisample)
         gpu_storage.SRVTexture.metadata =
             TextureMetadata(Texture->arrayLength(View), 0) |
