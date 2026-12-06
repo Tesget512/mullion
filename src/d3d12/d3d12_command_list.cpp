@@ -3659,6 +3659,21 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
+    // AMDRadeonX6000MTLDriver leaves MSAA CMASK fast-clear unexpanded on untouched tiles when
+    // read via bindless argument buffers (probe-verified). Use a full-view draw clear so CB
+    // writes all samples directly.
+    if (device_->quirks.msaa_fast_clear_bindless_hazard && AttachmentDesc.Texture->sampleCount() > 1) {
+      WMTClearColor clear_color{Color[0], Color[1], Color[2], Color[3]};
+      SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), clear_color);
+      UsedTexture(AttachmentDesc.Texture);
+      allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
+      allocator_->clear_rtv_.clear(
+          0, 0, AttachmentDesc.Width, AttachmentDesc.Height, AttachmentDesc.RenderTargetArrayLength,
+          {float(clear_color.r), float(clear_color.g), float(clear_color.b), float(clear_color.a)}
+      );
+      allocator_->clear_rtv_.end();
+      return;
+    }
     // the first free color of a clear pass of the same size, which has no view of the texture yet
     auto encoder_info = JoinableClear(AttachmentDesc);
     unsigned slot = 0;

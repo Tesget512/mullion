@@ -17,6 +17,12 @@ struct GpuQuirks {
   // AMDRadeonX6000MTLDriver averages sRGB multisample resolve attachments in encoded sRGB
   // space (0x80) rather than D3D12 linear space (0xbc). Force shader resolve for sRGB formats.
   bool srgb_msaa_resolve_not_linear = false;
+
+  // AMDRadeonX6000MTLDriver leaves MSAA CMASK fast-clear (MTLLoadActionClear) unexpanded on
+  // untouched tiles (empty clear / discard / sample_mask == 0) when subsequently read via
+  // bindless argument buffers (gpuResourceID + useResource:), returning stale pre-clear VRAM
+  // data. Clear MSAA RTVs via a full-view draw pass so CB writes every sample tile directly.
+  bool msaa_fast_clear_bindless_hazard = false;
 };
 
 inline GpuQuirks
@@ -29,6 +35,7 @@ DetectGpuQuirks(WMT::Device device) {
   // never enable on Apple Silicon, NVIDIA/NullMoth, or Intel GPUs.
   if (!is_apple_gpu && name.find("AMD Radeon") != std::string::npos) {
     quirks.srgb_msaa_resolve_not_linear = true;
+    quirks.msaa_fast_clear_bindless_hazard = true;
   }
 
   const std::string override_str = env::getEnvVar("D3DM_X86_QUIRKS");
@@ -61,16 +68,20 @@ DetectGpuQuirks(WMT::Device device) {
 
       if (tok == "srgb_msaa_resolve_not_linear") {
         quirks.srgb_msaa_resolve_not_linear = enable;
+      } else if (tok == "msaa_fast_clear_bindless_hazard") {
+        quirks.msaa_fast_clear_bindless_hazard = enable;
       } else {
         WARN("D3DM_X86_QUIRKS: unknown quirk token '", tok, "'");
       }
     }
   }
 
-  if (quirks.srgb_msaa_resolve_not_linear || !override_str.empty()) {
+  if (quirks.srgb_msaa_resolve_not_linear || quirks.msaa_fast_clear_bindless_hazard || !override_str.empty()) {
     Logger::info(str::format(
         "GpuQuirks (", name, "): srgb_msaa_resolve_not_linear=",
         quirks.srgb_msaa_resolve_not_linear ? 1 : 0,
+        " msaa_fast_clear_bindless_hazard=",
+        quirks.msaa_fast_clear_bindless_hazard ? 1 : 0,
         override_str.empty() ? "" : " (override=" + override_str + ")"
     ));
   }
