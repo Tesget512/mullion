@@ -360,9 +360,7 @@ private:
   // configuration, which is the process's
   DXGI_ADAPTER_DESC3 desc_ = {};
   uint64_t memory_ = 0;
-<<<<<<< HEAD
   uint64_t shared_system_memory_ = 0;
-=======
   // every device's pooled memory, of all the process's adapters (IMTLDXGIAdapter::PooledMemory)
   static inline std::atomic<uint64_t> pooled_memory = 0;
 
@@ -373,7 +371,6 @@ public:
   }
 
 private:
->>>>>>> 45d243ca (d3d12: released textures made with CREATE_NOT_ZEROED are reused while their memory is resident)
   uint64_t mem_reserved_[2] = {0, 0};
   std::atomic<DWORD> event_cookie_{0};
 };
