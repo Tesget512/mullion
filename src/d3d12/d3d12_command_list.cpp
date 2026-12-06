@@ -4858,10 +4858,10 @@ public:
     auto dst_view = view(dst, false), src_view = view(src, true);
     D3D12_RECT whole{0, 0, (LONG)src->texture->width(src_view), (LONG)src->texture->height(src_view)},
         rect = pSrcRect ? *pSrcRect : whole;
+    if (rect.left >= rect.right || rect.top >= rect.bottom)
+      return;
     auto planes = DepthStencilPlanarFlags(dst->texture->pixelFormat());
     const bool needs_temp = !planes && !(dst->texture->usage() & WMTTextureUsageRenderTarget);
-    if (needs_temp && (rect.left >= rect.right || rect.top >= rect.bottom))
-      return;
 
     Rc<Texture> temp;
     Rc<Texture> target = dst->texture;
@@ -5109,11 +5109,14 @@ public:
 
   void STDMETHODCALLTYPE
   EndRenderPass() {
-    for (auto &[r, sub] : pass_resolves_)
+    for (auto &[r, sub] : pass_resolves_) {
+      // D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS: an all-zero SrcRect resolves the whole subresource
+      const bool empty_zero_rect = !sub.SrcRect.left && !sub.SrcRect.top && !sub.SrcRect.right && !sub.SrcRect.bottom;
       ResolveSubresourceRegion(
           r.pDstResource, sub.DstSubresource, sub.DstX, sub.DstY, r.pSrcResource, sub.SrcSubresource,
-          const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode
+          empty_zero_rect ? nullptr : const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode
       );
+    }
     pass_resolves_.clear();
     // the pass's targets "are not propagated out to the Command List": a draw after it has none
     OMSetRenderTargets(0, nullptr, FALSE, nullptr);
