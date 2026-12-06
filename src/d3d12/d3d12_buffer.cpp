@@ -122,7 +122,6 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
-<<<<<<< HEAD
     const bool is_uav = (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     if (is_uav)
       device_->RegisterResidencyAndVA(buffer->current());
@@ -130,11 +129,8 @@ public:
       device_->RegisterReadOnlyResidencyAndVA(buffer->current());
     const bool allocated_on_heap = buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap);
     residency_registered_ = !allocated_on_heap;
-=======
-    device_->RegisterResidencyAndVA(buffer->current());
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
->>>>>>> 068aab27 (d3d12: an aliasing barrier orders memory two buffers over the application's memory reach)
 
     return S_OK;
   };
