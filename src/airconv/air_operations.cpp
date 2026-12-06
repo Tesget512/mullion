@@ -94,18 +94,27 @@ AIRBuilderResult unpack_fvec4_from_addr(
   llvm::Type *src_type = nullptr;
   uint32_t align = 0;
   llvm::Type *dst_type = nullptr;
+  llvm::Type *unpack_src_type = nullptr;
+  llvm::Type *unpack_dst_type = nullptr;
   switch (format) {
   case MTLAttributeFormat::UCharNormalized:
-    op = "unorm1x8.f32";
+    // Lower narrow/non-standard AIR unpacks through standard 32-bit Metal AIR intrinsics
+    // (unorm4x8/snorm4x8/unorm2x16/snorm2x16) so AMD SC and standard AIR->SPIR-V backends
+    // never reject unorm1x8/snorm1x8/unorm1x16/snorm1x16 as calls to undefined labels.
+    op = "unorm4x8.v4f32";
     src_type = types._byte;
     align = 1;
     dst_type = types._float;
+    unpack_src_type = types._int;
+    unpack_dst_type = types._float4;
     break;
   case MTLAttributeFormat::UChar2Normalized:
-    op = "unorm2x8.v2f32";
+    op = "unorm4x8.v4f32";
     src_type = types._short;
     align = 1;
     dst_type = types._float2;
+    unpack_src_type = types._int;
+    unpack_dst_type = types._float4;
     break;
   case MTLAttributeFormat::UChar4Normalized:
   case MTLAttributeFormat::UChar4Normalized_BGRA:
@@ -116,16 +125,20 @@ AIRBuilderResult unpack_fvec4_from_addr(
     dst_type = types._float4;
     break;
   case MTLAttributeFormat::CharNormalized:
-    op = "snorm1x8.f32";
+    op = "snorm4x8.v4f32";
     src_type = types._byte;
     align = 1;
     dst_type = types._float;
+    unpack_src_type = types._int;
+    unpack_dst_type = types._float4;
     break;
   case MTLAttributeFormat::Char2Normalized:
-    op = "snorm2x8.v2f32";
+    op = "snorm4x8.v4f32";
     src_type = types._short;
     align = 1;
     dst_type = types._float2;
+    unpack_src_type = types._int;
+    unpack_dst_type = types._float4;
     break;
   case MTLAttributeFormat::Char4Normalized:
     op = "snorm4x8.v4f32";
@@ -134,10 +147,12 @@ AIRBuilderResult unpack_fvec4_from_addr(
     dst_type = types._float4;
     break;
   case MTLAttributeFormat::UShortNormalized:
-    op = "unorm1x16.f32";
+    op = "unorm2x16.v2f32";
     src_type = types._short;
     align = 2;
     dst_type = types._float;
+    unpack_src_type = types._int;
+    unpack_dst_type = types._float2;
     break;
   case MTLAttributeFormat::UShort2Normalized:
     op = "unorm2x16.v2f32";
@@ -146,10 +161,12 @@ AIRBuilderResult unpack_fvec4_from_addr(
     dst_type = types._float2;
     break;
   case MTLAttributeFormat::ShortNormalized:
-    op = "snorm1x16.f32";
+    op = "snorm2x16.v2f32";
     src_type = types._short;
     align = 2;
     dst_type = types._float;
+    unpack_src_type = types._int;
+    unpack_dst_type = types._float2;
     break;
   case MTLAttributeFormat::Short2Normalized:
     op = "snorm2x16.v2f32";
@@ -186,13 +203,21 @@ AIRBuilderResult unpack_fvec4_from_addr(
     break;
   }
   assert(src_type && dst_type);
-  pvalue ret = co_yield call_unpack_impl(
-    op,
-    co_yield load_from_device_buffer(
-      src_type, base_addr, aligned_offset, 0, align
-    ),
-    src_type, dst_type
+  pvalue raw = co_yield load_from_device_buffer(
+    src_type, base_addr, aligned_offset, 0, align
   );
+  pvalue ret;
+  if (unpack_src_type && unpack_src_type != src_type) {
+    raw = builder.CreateZExt(raw, unpack_src_type);
+    ret = co_yield call_unpack_impl(op, raw, unpack_src_type, unpack_dst_type);
+    if (dst_type == types._float) {
+      ret = builder.CreateExtractElement(ret, (uint64_t)0);
+    } else if (dst_type == types._float2 && unpack_dst_type == types._float4) {
+      ret = builder.CreateShuffleVector(ret, {0, 1});
+    }
+  } else {
+    ret = co_yield call_unpack_impl(op, raw, src_type, dst_type);
+  }
   if (format == MTLAttributeFormat::UChar4Normalized_BGRA) {
     ret = builder.CreateShuffleVector(ret, {2, 1, 0, 3});
   }
