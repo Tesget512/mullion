@@ -298,9 +298,6 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   std::map<uint64_t, std::vector<uint64_t>> sparse_buffer_mappings_;
   // whether a tile of a reserved buffer has ever been mapped, by UpdateTileMappings on any queue: never false again
   std::atomic<bool> sparse_tiles_mapped_ = false;
-  // the buffers alive over the application's memory, and whether two ever were at once (ImportedAliases)
-  std::atomic<uint64_t> imported_buffers_ = 0;
-  std::atomic<bool> imported_aliases_ = false;
   // what a null acceleration structure is to a ray query: a top-level structure of nothing
   std::unique_ptr<AccelerationStructure> null_scene_;
 
@@ -357,7 +354,6 @@ public:
 
   ~MTLD3D12DeviceImpl() {
     heartbeat::Forget(heartbeat_);
-    AgeTexturePool(0);
     if (archive_opener_)
       archive_opener_->Cancel();
     if (archive_writer_.joinable()) {
@@ -403,8 +399,6 @@ public:
         readonly_residency_set_.setReadOnly(true);
     }
     heartbeat_ = heartbeat::Watch([this] {
-      // an idle GPU: the pooled textures no target is made from go back
-      AgeTexturePool();
       std::unique_lock<mullion::mutex> lock(residency_lock_);
       if (std::exchange(residency_dirty_, false)) {
         residency_set_.commit();
@@ -1087,7 +1081,7 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS16))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS16 *>(pFeatureData);
-      out->GPUUploadHeapSupported = TRUE;
+      out->GPUUploadHeapSupported = !advertise_numa_;
       out->DynamicDepthBiasSupported = TRUE;
       return S_OK;
     }
@@ -1708,14 +1702,11 @@ public:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
       __ret->MemoryPoolPreference = advertise_numa_ ? D3D12_MEMORY_POOL_L1 : D3D12_MEMORY_POOL_L0;
       break;
+    // a GPU upload heap's are an upload heap's on a UMA adapter (D3D12 GPU Upload Heaps)
     case D3D12_HEAP_TYPE_UPLOAD:
-      __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
-      __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-      break;
-    // an upload heap's on a UMA adapter, the GPU's own memory on another (D3D12 GPU Upload Heaps)
     case sdk::D3D12_HEAP_TYPE_GPU_UPLOAD:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
-      __ret->MemoryPoolPreference = advertise_numa_ ? D3D12_MEMORY_POOL_L1 : D3D12_MEMORY_POOL_L0;
+      __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
       break;
     case D3D12_HEAP_TYPE_READBACK:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
@@ -1745,13 +1736,11 @@ public:
     if (FAILED(hr))
       return hr;
     // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
-    auto size = [&] {
-      D3D12_RESOURCE_ALLOCATION_INFO info;
-      uint64_t bytes = GetResourceAllocationInfo(&info, 0, 1, pDesc)->SizeInBytes;
-      return bytes == ~(uint64_t)0 ? 0 : bytes;
-    };
-    // the pooled textures (TakePooledTexture) go first
-    if (!memory::Admit(GetMTLDevice(), size) && (AgeTexturePool(0), !memory::Admit(GetMTLDevice(), size)))
+    if (!memory::Admit(GetMTLDevice(), [&] {
+          D3D12_RESOURCE_ALLOCATION_INFO info;
+          uint64_t bytes = GetResourceAllocationInfo(&info, 0, 1, pDesc)->SizeInBytes;
+          return bytes == ~(uint64_t)0 ? 0 : bytes;
+        }))
       return FAIL(E_OUTOFMEMORY);
     switch (pDesc->Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
@@ -2757,11 +2746,6 @@ public:
         longest_pipeline_ms_, " ms longest"));
   }
 
-  void
-  PooledMemory(int64_t delta) override {
-    adapter_->PooledMemory(delta);
-  }
-
   HRESULT
   RegisterResidency(WMT::Allocation allocation) {
     std::unique_lock<mullion::mutex> lock(residency_lock_);
@@ -2896,19 +2880,6 @@ public:
   bool
   SparseTilesMapped() override {
     return sparse_tiles_mapped_.load(std::memory_order_acquire);
-  }
-
-  void
-  ImportedBuffer(bool alive) override {
-    if (!alive)
-      imported_buffers_.fetch_sub(1, std::memory_order_relaxed);
-    else if (imported_buffers_.fetch_add(1, std::memory_order_relaxed))
-      imported_aliases_.store(true, std::memory_order_release);
-  }
-
-  bool
-  ImportedAliases() override {
-    return imported_aliases_.load(std::memory_order_acquire);
   }
 
   void

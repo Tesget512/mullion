@@ -1525,7 +1525,6 @@ public:
 
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
-    device_->AgeTexturePool();
     for (UINT i = 0; i < Count; i++)
       if (static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->encoder_count ==
           std::numeric_limits<size_t>::max()) {
@@ -1902,10 +1901,9 @@ public:
           break;
         }
         case EncoderType::Settle:
-          // an aliasing barrier once a reserved buffer exists, which orders nothing until one of its tiles was mapped
-          // or two buffers over the application's memory were alive: Starfield's 300 a frame (#32) cost 36 ms of
-          // command buffers on Metal 3 and 10 ms on Metal 4 with none
-          if (device_->SparseTilesMapped() || device_->ImportedAliases()) {
+          // an aliasing barrier once a reserved buffer exists, which orders nothing until one of its tiles was mapped:
+          // Starfield's 300 a frame (#32) cost 36 ms of command buffers on Metal 3 and 10 ms on Metal 4 with none
+          if (device_->SparseTilesMapped()) {
             scope.OrderAliases();
             cmdbuf = scope.inflight->cmdbuf;
           }
@@ -2373,10 +2371,9 @@ public:
     }
     case EncoderType::Settle:
       // the encoding threads' aliasing barriers (Parallel); the queue's are the scope's (OrderAliases). none while no
-      // reserved buffer's tile was mapped (SparseTilesMapped) and no two buffers over the application's memory were
-      // alive (ImportedAliases)
+      // reserved buffer's tile was mapped (SparseTilesMapped)
       if constexpr (Metal4)
-        if (device_->SparseTilesMapped() || device_->ImportedAliases())
+        if (device_->SparseTilesMapped())
           cmdbuf.orderAliases(true);
       break;
     default:
@@ -2426,7 +2423,7 @@ public:
     // next part's, as OrderAliases carries it to the next command buffer. the last's is the queue's after them
     std::vector<bool> carried(parts + 1);
     carried[0] = order_aliases_;
-    const bool mapped = device_->SparseTilesMapped() || device_->ImportedAliases();
+    const bool mapped = device_->SparseTilesMapped();
     for (unsigned k = 0; k < parts; k++) {
       carried[k + 1] = carried[k];
       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
@@ -2975,14 +2972,6 @@ public:
       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
     else
       cmdbuf.presentDrawable(drawable);
-    // a swap chain makes a new scaler when its layer's size changes (FollowLayerSize): the one this frame upscales
-    // with, and its texture, last until the GPU is done with them
-    if (scaler && upscaled)
-      scope.inflight->completed = [then = std::move(scope.inflight->completed), scaler = Rc(scaler),
-                                   upscaled = WMT::Reference<WMT::Texture>(upscaled)] {
-        if (then)
-          then();
-      };
     if ((!dump_frames.empty() || !dump_trigger.empty()) && DumpFrame(backbuffer, *scope.inflight, id, number))
       scope.inflight->settles = true;
     scope.inflight->semaphore = hLantecyWaitable;
